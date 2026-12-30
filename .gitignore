@@ -1,0 +1,64 @@
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+config.json
+secrets.json
+**/secrets.json
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Local data and database journals
+*.db
+*.db-*
+*.sqlite*
+*.sqlite-*
+*.journal
+*.bak
+*.backup
+*.dump
+backups/
+**/backups/
+
+# Runtime logs and lock files
+*.log
+.*.lock
+logs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python and tool caches
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.tox/
+*.py[cod]
+.coverage
+.coverage.*
+htmlcov/
+
+# Temporary/editor and operating-system files
+*.tmp
+*.temp
+*.swp
+*.swo
+*.orig
+*~
+Thumbs.db
+.DS_Store
+
+# Build artifacts
+build/
+dist/
+*.egg-info/

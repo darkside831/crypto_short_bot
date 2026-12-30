@@ -1,0 +1,261 @@
+import json
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .storage import data_path
+
+_TRADE_COLUMNS = {
+    "trade_id": "TEXT",
+    "entry_at": "TEXT",
+    "entry_score": "REAL",
+    "entry_signals": "TEXT",
+    "position_size": "REAL",
+    "leverage": "REAL",
+    "exit_reason": "TEXT",
+    "stop_triggered_at": "TEXT",
+    "stop_trigger_price": "REAL",
+    "observed_exit_price": "REAL",
+    "max_favorable_excursion": "REAL",
+    "max_adverse_excursion": "REAL",
+    "gross_pnl": "REAL",
+    "estimated_entry_fee": "REAL",
+    "estimated_exit_fee": "REAL",
+    "estimated_slippage": "REAL",
+    "estimated_funding": "REAL",
+    "estimated_expenses": "REAL",
+    "gross_roi_pct": "REAL",
+    "net_roi_pct": "REAL",
+    "expense_source": "TEXT",
+    "funding_source": "TEXT",
+}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class TradeHistory:
+    def __init__(self, path: str | Path | None = None):
+        path = path or data_path("crypto_short_bot.db")
+        self.path = Path(path)
+        self.connection = sqlite3.connect(
+            str(path),
+            check_same_thread=False,
+            timeout=30,
+        )
+        self.connection.execute("PRAGMA busy_timeout=30000")
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS trades "
+            "(closed_at TEXT, symbol TEXT, net_pnl REAL, entry REAL, exit REAL, "
+            "fees REAL DEFAULT 0, funding REAL DEFAULT 0, slippage REAL DEFAULT 0)"
+        )
+        columns = {
+            row[1]
+            for row in self.connection.execute("PRAGMA table_info(trades)").fetchall()
+        }
+        additions = {
+            **{name: "REAL DEFAULT 0" for name in ("fees", "funding", "slippage")},
+            **_TRADE_COLUMNS,
+        }
+        for name, sql_type in additions.items():
+            if name not in columns:
+                self.connection.execute(f"ALTER TABLE trades ADD COLUMN {name} {sql_type}")
+        self.connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS trades_trade_id_unique "
+            "ON trades(trade_id) WHERE trade_id IS NOT NULL"
+        )
+        self.connection.commit()
+
+    def record(
+        self,
+        symbol: str,
+        net_pnl: float,
+        entry: float,
+        exit_price: float,
+        fees: float = 0.0,
+        funding: float = 0.0,
+        slippage: float = 0.0,
+        *,
+        trade_id: str | None = None,
+        closed_at: str | None = None,
+        entry_at: str | None = None,
+        entry_score: float | None = None,
+        entry_signals: dict | list | None = None,
+        position_size: float | None = None,
+        leverage: float | None = None,
+        exit_reason: str | None = None,
+        stop_triggered_at: str | None = None,
+        stop_trigger_price: float | None = None,
+        observed_exit_price: float | None = None,
+        max_favorable_excursion: float | None = None,
+        max_adverse_excursion: float | None = None,
+        gross_pnl: float | None = None,
+        estimated_entry_fee: float | None = None,
+        estimated_exit_fee: float | None = None,
+        estimated_slippage: float | None = None,
+        estimated_funding: float | None = None,
+        estimated_expenses: float | None = None,
+        gross_roi_pct: float | None = None,
+        net_roi_pct: float | None = None,
+        expense_source: str | None = None,
+        funding_source: str | None = None,
+    ) -> int:
+        trade_id = trade_id or str(uuid.uuid4())
+        signals_json = (
+            json.dumps(entry_signals, sort_keys=True)
+            if entry_signals is not None
+            else None
+        )
+        values = (
+            closed_at or _utc_now(),
+            symbol,
+            float(net_pnl),
+            float(entry),
+            float(exit_price),
+            float(fees),
+            float(funding),
+            float(slippage),
+            trade_id,
+            entry_at,
+            entry_score,
+            signals_json,
+            position_size,
+            leverage,
+            exit_reason,
+            stop_triggered_at,
+            stop_trigger_price,
+            observed_exit_price if observed_exit_price is not None else exit_price,
+            max_favorable_excursion,
+            max_adverse_excursion,
+            gross_pnl,
+            estimated_entry_fee,
+            estimated_exit_fee,
+            estimated_slippage,
+            estimated_funding,
+            estimated_expenses,
+            gross_roi_pct,
+            net_roi_pct,
+            expense_source,
+            funding_source,
+        )
+        with self.connection:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO trades "
+                "(closed_at, symbol, net_pnl, entry, exit, fees, funding, slippage, "
+                "trade_id, entry_at, entry_score, entry_signals, position_size, leverage, "
+                "exit_reason, stop_triggered_at, stop_trigger_price, observed_exit_price, "
+                "max_favorable_excursion, max_adverse_excursion, gross_pnl, "
+                "estimated_entry_fee, estimated_exit_fee, estimated_slippage, "
+                "estimated_funding, estimated_expenses, gross_roi_pct, net_roi_pct, "
+                "expense_source, funding_source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                values,
+            )
+            row = self.connection.execute(
+                "SELECT rowid FROM trades WHERE trade_id=?",
+                (trade_id,),
+            ).fetchone()
+        if not row:
+            raise RuntimeError("trade history record was not persisted")
+        return int(row[0])
+
+    def has_trade_id(self, trade_id: str) -> bool:
+        return self.connection.execute(
+            "SELECT 1 FROM trades WHERE trade_id=?",
+            (trade_id,),
+        ).fetchone() is not None
+
+    def statistics(self) -> dict:
+        rows = self.connection.execute(
+            "SELECT net_pnl, gross_pnl, estimated_expenses, "
+            "estimated_entry_fee, estimated_exit_fee, estimated_funding, "
+            "estimated_slippage FROM trades"
+        ).fetchall()
+        wins = sum(row[0] > 0 for row in rows)
+        losses = sum(row[0] < 0 for row in rows)
+        total = len(rows)
+        expense_rows = [row for row in rows if row[2] is not None]
+        fee_rows = [
+            row for row in rows
+            if row[3] is not None or row[4] is not None
+        ]
+        gross_rows = [row for row in rows if row[1] is not None]
+        gross_profit = sum(max(float(row[1]), 0.0) for row in gross_rows)
+        gross_loss = sum(abs(min(float(row[1]), 0.0)) for row in gross_rows)
+        net_profit = sum(max(float(row[0]), 0.0) for row in rows)
+        net_loss = sum(abs(min(float(row[0]), 0.0)) for row in rows)
+        return {
+            "total_trades": total,
+            "winning_trades": wins,
+            "losing_trades": losses,
+            "win_rate": 100 * wins / total if total else 0.0,
+            "average_net_profit": (
+                sum(row[0] for row in rows if row[0] > 0) / wins if wins else 0.0
+            ),
+            "average_net_loss": (
+                sum(row[0] for row in rows if row[0] < 0) / losses
+                if losses
+                else 0.0
+            ),
+            "gross_pnl": sum(float(row[1]) for row in gross_rows),
+            "net_pnl": sum(float(row[0]) for row in rows),
+            "net_profit": net_profit,
+            "net_loss": net_loss,
+            "gross_profit": gross_profit,
+            "gross_loss": gross_loss,
+            "profit_factor": net_profit / net_loss if net_loss else None,
+            "gross_profit_factor": (
+                gross_profit / gross_loss if gross_loss else None
+            ),
+            "gross_complete_trades": len(gross_rows),
+            "gross_unknown_trades": total - len(gross_rows),
+            "total_fees": sum(
+                float(row[3] or 0) + float(row[4] or 0)
+                for row in fee_rows
+            ),
+            "fee_estimate_trades": len(fee_rows),
+            "total_funding": sum(
+                float(row[5] or 0) for row in rows if row[5] is not None
+            ),
+            "funding_estimate_trades": sum(row[5] is not None for row in rows),
+            "total_slippage": sum(
+                float(row[6] or 0) for row in rows if row[6] is not None
+            ),
+            "estimated_expenses": sum(float(row[2] or 0) for row in expense_rows),
+            "expense_complete_trades": len(expense_rows),
+            "expense_unknown_trades": total - len(expense_rows),
+        }
+
+    def recent(self, limit: int = 100) -> list[dict]:
+        rows = self.connection.execute(
+            "SELECT closed_at, symbol, net_pnl, entry, exit, trade_id, entry_at, "
+            "entry_score, entry_signals, position_size, leverage, exit_reason, "
+            "stop_triggered_at, stop_trigger_price, observed_exit_price, max_favorable_excursion, "
+            "max_adverse_excursion, gross_pnl, estimated_entry_fee, estimated_exit_fee, "
+            "estimated_slippage, estimated_funding, estimated_expenses, gross_roi_pct, "
+            "net_roi_pct, expense_source, funding_source "
+            "FROM trades ORDER BY closed_at DESC, rowid DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        keys = (
+            "closed_at", "symbol", "net_pnl", "entry", "exit", "trade_id",
+            "entry_at", "entry_score", "entry_signals", "position_size", "leverage",
+            "exit_reason", "stop_triggered_at", "stop_trigger_price", "observed_exit_price",
+            "max_favorable_excursion", "max_adverse_excursion", "gross_pnl",
+            "estimated_entry_fee", "estimated_exit_fee", "estimated_slippage",
+            "estimated_funding", "estimated_expenses", "gross_roi_pct",
+            "net_roi_pct", "expense_source", "funding_source",
+        )
+        result = []
+        for row in rows:
+            item = dict(zip(keys, row))
+            if item["entry_signals"]:
+                try:
+                    item["entry_signals"] = json.loads(item["entry_signals"])
+                except json.JSONDecodeError:
+                    item["entry_signals"] = None
+            result.append(item)
+        return result

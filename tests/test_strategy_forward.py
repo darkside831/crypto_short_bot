@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from crypto_short_bot.models import Candidate
+from crypto_short_bot.strategy_forward import (
+    STRATEGY_A,
+    STRATEGY_B,
+    STRATEGY_C,
+    STRATEGY_D,
+    STRATEGIES,
+    StrategyForwardPaper,
+)
+
+
+CONFIG = {
+    "starting_active_capital": 8.0,
+    "maximum_active_capital": 10.0,
+    "saved_profits": 0.0,
+    "daily_loss_limit_pct": 100.0,
+    "losing_streak_pause_seconds": 1800,
+    "minimum_entry_score": 75,
+    "leverage": 5,
+    "emergency_stop_gross_roi_pct": 5.0,
+    "trailing_activation_gross_roi_pct": 5.0,
+    "trailing_distance_pct": 0.6,
+    "position_monitor_interval_seconds": 2,
+    "paper_execution_delay_seconds": 0,
+    "paper_taker_fee_rate": 0.001,
+    "paper_slippage_bps": 5.0,
+    "paper_fixed_take_profit_gross_roi_pct": 10.0,
+    "paper_fixed_stop_loss_gross_roi_pct": 5.0,
+    "forward_max_positions": 10,
+    "forward_max_position_margin_pct": 8.0,
+    "forward_max_portfolio_margin_pct": 80.0,
+    "forward_max_correlated_margin_pct": 40.0,
+    "forward_correlation_threshold": 0.8,
+}
+
+
+class FakeExchange:
+    def __init__(self):
+        self.exchange = self
+        self.prices = {}
+
+    def market(self, _symbol):
+        return {"taker": 0.001}
+
+    def fetch_ticker(self, symbol):
+        return {"last": self.prices.get(symbol, 100.0)}
+
+    def estimate_paper_funding(self, *_args):
+        return {"amount": 0.0, "source": "test funding estimate"}
+
+
+def _candidate(index: int, returns=()) -> Candidate:
+    return Candidate(
+        symbol=f"COIN{index}/USDT:USDT",
+        change_24h_pct=-4.0,
+        close=100.0,
+        trend_score=80.0,
+        market_returns=tuple(returns),
+    )
+
+
+def _paper(tmp_path, monkeypatch):
+    paths = {
+        strategy: tmp_path / f"{index}.db"
+        for index, strategy in enumerate(STRATEGIES)
+    }
+    monkeypatch.setattr(
+        "crypto_short_bot.strategy_forward.STRATEGY_DATABASES",
+        paths,
+    )
+    return StrategyForwardPaper(CONFIG, FakeExchange())
+
+
+def test_four_independent_accounts_open_up_to_ten_positions(tmp_path, monkeypatch):
+    paper = _paper(tmp_path, monkeypatch)
+    candidates = [_candidate(index) for index in range(12)]
+
+    paper.process_signals(
+        {"TOP LOSERS": candidates, "BEARISH CONTINUATION": candidates}
+    )
+
+    status = paper.status()
+    assert set(status) == {STRATEGY_A, STRATEGY_B, STRATEGY_C, STRATEGY_D}
+    for strategy in STRATEGIES:
+        assert status[strategy]["position_count"] == 10
+        assert status[strategy]["margin_exposure"] == pytest.approx(6.4)
+        assert status[strategy]["notional_exposure"] == pytest.approx(32.0)
+
+
+def test_correlated_margin_cap_and_strategy_account_isolation(tmp_path, monkeypatch):
+    paper = _paper(tmp_path, monkeypatch)
+    shared = tuple(
+        (index * 900_000, (-1.0) ** index * 0.01)
+        for index in range(1, 66)
+    )
+    candidates = [_candidate(index, shared) for index in range(8)]
+
+    paper.process_signals(
+        {"TOP LOSERS": candidates, "BEARISH CONTINUATION": []}
+    )
+
+    status = paper.status()
+    assert status[STRATEGY_A]["position_count"] == 5
+    assert status[STRATEGY_A]["correlated_margin"] == pytest.approx(3.2)
+    assert status[STRATEGY_B]["position_count"] == 5
+    assert status[STRATEGY_C]["position_count"] == 0
+    assert status[STRATEGY_D]["position_count"] == 0
+
+
+def test_realized_risk_and_capital_are_independent_per_strategy(tmp_path, monkeypatch):
+    paper = _paper(tmp_path, monkeypatch)
+    account_a = paper.accounts[STRATEGY_A]
+    account_b = paper.accounts[STRATEGY_B]
+    account_a["risk"].record_closed_trade(-0.25)
+
+    assert account_a["risk"].active_capital == pytest.approx(7.75)
+    assert account_b["risk"].active_capital == pytest.approx(8.0)
+    assert account_b["risk"].daily_realized_pnl == 0
+
+
+def test_original_account_lockout_does_not_block_independent_portfolios(
+    tmp_path, monkeypatch
+):
+    paths = {
+        strategy: tmp_path / f"{index}.db"
+        for index, strategy in enumerate(STRATEGIES)
+    }
+    monkeypatch.setattr(
+        "crypto_short_bot.strategy_forward.STRATEGY_DATABASES",
+        paths,
+    )
+    config = {**CONFIG, "daily_loss_limit_pct": 1.0}
+    paper = StrategyForwardPaper(config, FakeExchange())
+    paper.accounts[STRATEGY_A]["risk"].record_closed_trade(-0.25)
+    candidate = _candidate(1, ((1_700_000_000_000, 0.01),))
+
+    paper.process_signals(
+        {
+            "TOP LOSERS": [candidate],
+            "BEARISH CONTINUATION": [candidate],
+        }
+    )
+    status = paper.status()
+
+    assert status[STRATEGY_A]["entry_block_reason"] == "DAILY LOSS LIMIT REACHED"
+    assert status[STRATEGY_A]["position_count"] == 0
+    assert status[STRATEGY_A]["entries_rejected"] == 1
+    assert status[STRATEGY_A]["market_observations"] == 1
+    assert status[STRATEGY_A]["signals_generated"] == 1
+    assert status[STRATEGY_A]["research_open_positions"] == 1
+    assert status[STRATEGY_B]["entry_block_reason"] == ""
+    assert status[STRATEGY_B]["position_count"] == 1
+    assert status[STRATEGY_C]["position_count"] == 1
+    assert status[STRATEGY_D]["position_count"] == 1
+
+
+def test_locked_portfolios_keep_recording_research_without_opening_positions(
+    tmp_path, monkeypatch
+):
+    paper = _paper(tmp_path, monkeypatch)
+    candidate = _candidate(1, ((1_700_000_000_000, 0.01),))
+    for account in paper.accounts.values():
+        account["risk"].record_closed_trade(-9.0)
+
+    paper.process_signals(
+        {
+            "TOP LOSERS": [candidate],
+            "BEARISH CONTINUATION": [candidate],
+        }
+    )
+
+    status = paper.status()
+    assert paper.has_open_positions()
+    for strategy in STRATEGIES:
+        assert status[strategy]["entry_block_reason"] == "DAILY LOSS LIMIT REACHED"
+        assert status[strategy]["position_count"] == 0
+        assert status[strategy]["market_observations"] == 1
+        assert status[strategy]["signals_generated"] == 1
+        assert status[strategy]["entries_approved"] == 0
+        assert status[strategy]["entries_rejected"] == 1
+        assert status[strategy]["research_open_positions"] == 1
+
+
+def test_missing_candles_are_recorded_as_offline_not_connected(
+    tmp_path, monkeypatch
+):
+    paper = _paper(tmp_path, monkeypatch)
+    candidate = _candidate(1)
+    candidate.rejection_reasons = ("market data unavailable",)
+
+    paper.process_signals(
+        {"TOP LOSERS": [candidate], "BEARISH CONTINUATION": [candidate]}
+    )
+
+    for account in paper.accounts.values():
+        assert account["runtime"].market_connectivity()["state"] == "OFFLINE"
+        assert account["book"].research_metrics()["market_observations"] == 1
+
+
+def test_research_only_outcome_never_changes_paper_account_or_risk(
+    tmp_path, monkeypatch
+):
+    paper = _paper(tmp_path, monkeypatch)
+    account = paper.accounts[STRATEGY_A]
+    candidate = _candidate(1, ((1_700_000_000_000, 0.01),))
+    starting_capital = account["risk"].active_capital
+
+    opened, reason = account["book"].open_research_signal(
+        candidate,
+        fee_rate=0.001,
+        leverage=5,
+        slippage_bps=5,
+    )
+    assert opened and not reason
+    research_position = account["book"].research_open_positions()[0]
+    paper._monitor_research_position(
+        STRATEGY_A,
+        account,
+        research_position,
+        101.0,
+    )
+    research_position = account["book"].research_open_positions()[0]
+    paper._monitor_research_position(
+        STRATEGY_A,
+        account,
+        research_position,
+        101.2,
+    )
+
+    metrics = account["book"].research_metrics()
+    assert metrics["research_completed_outcomes"] == 1
+    assert metrics["research_net_pnl"] < 0
+    assert account["book"].research_open_positions() == []
+    assert account["book"].positions() == []
+    assert account["history"].statistics()["total_trades"] == 0
+    assert account["risk"].active_capital == pytest.approx(starting_capital)
+    assert account["risk"].daily_realized_pnl == 0
+
+
+def test_fixed_tp_exit_records_observed_price_and_estimated_expenses(
+    tmp_path, monkeypatch
+):
+    paper = _paper(tmp_path, monkeypatch)
+    candidate = _candidate(1)
+    book = paper.accounts[STRATEGY_B]["book"]
+    position = book.open_short(
+        candidate,
+        margin=0.64,
+        leverage=5,
+        fee_rate=0.001,
+        slippage_bps=5,
+        emergency_stop_roi_pct=5,
+        take_profit_roi_pct=10,
+        fixed_stop_roi_pct=5,
+    )
+    paper.exchange.prices[candidate.symbol] = 97.9
+
+    paper._monitor_position(
+        STRATEGY_B,
+        paper.accounts[STRATEGY_B],
+        position,
+        98.0,
+    )
+    pending = paper.accounts[STRATEGY_B]["book"].positions()[0]
+    assert pending["pending_exit_reason"] == "fixed_take_profit"
+    paper._monitor_position(
+        STRATEGY_B,
+        paper.accounts[STRATEGY_B],
+        pending,
+        97.9,
+    )
+
+    account = paper.accounts[STRATEGY_B]
+    assert account["book"].positions() == []
+    trade = account["history"].recent()[0]
+    assert trade["exit_reason"] == "fixed_take_profit"
+    assert trade["stop_trigger_price"] == pytest.approx(98.0)
+    assert trade["observed_exit_price"] == pytest.approx(97.9)
+    assert trade["estimated_expenses"] is not None
+    assert trade["estimated_funding"] == 0.0
+    assert account["risk"].reconciled
+
+
+def test_open_forward_positions_recover_after_restart(tmp_path, monkeypatch):
+    paper = _paper(tmp_path, monkeypatch)
+    candidate = _candidate(1)
+    paper.accounts[STRATEGY_A]["book"].open_short(
+        candidate,
+        margin=0.64,
+        leverage=5,
+        fee_rate=0.001,
+        slippage_bps=5,
+        emergency_stop_roi_pct=5,
+        take_profit_roi_pct=10,
+        fixed_stop_roi_pct=5,
+    )
+    paths = {
+        strategy: account["path"]
+        for strategy, account in paper.accounts.items()
+    }
+    for account in paper.accounts.values():
+        account["book"].connection.close()
+        account["history"].connection.close()
+        account["risk"].connection.close()
+
+    monkeypatch.setattr(
+        "crypto_short_bot.strategy_forward.STRATEGY_DATABASES",
+        paths,
+    )
+    restored = StrategyForwardPaper(CONFIG, FakeExchange())
+
+    assert restored.status()[STRATEGY_A]["position_count"] == 1
+    assert restored.status()[STRATEGY_B]["position_count"] == 0
+
+
+def test_legacy_forward_signal_history_is_migrated_without_data_loss(
+    tmp_path, monkeypatch
+):
+    paths = {
+        strategy: tmp_path / f"{index}.db"
+        for index, strategy in enumerate(STRATEGIES)
+    }
+    connection = sqlite3.connect(paths[STRATEGY_A])
+    connection.execute(
+        "CREATE TABLE forward_signals ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, "
+        "symbol TEXT, score REAL NOT NULL, qualified INTEGER NOT NULL, "
+        "reasons TEXT NOT NULL, market_conditions TEXT)"
+    )
+    connection.execute(
+        "INSERT INTO forward_signals "
+        "(observed_at,symbol,score,qualified,reasons,market_conditions) "
+        "VALUES ('2025-01-01T00:00:00Z','OLD/USDT:USDT',12,0,'[]',NULL)"
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setattr(
+        "crypto_short_bot.strategy_forward.STRATEGY_DATABASES",
+        paths,
+    )
+
+    paper = StrategyForwardPaper(CONFIG, FakeExchange())
+    paper.process_signals({"TOP LOSERS": [], "BEARISH CONTINUATION": []})
+
+    rows = paper.accounts[STRATEGY_A]["book"].connection.execute(
+        "SELECT symbol,strategy FROM forward_signals ORDER BY id"
+    ).fetchall()
+    assert rows == [
+        ("OLD/USDT:USDT", STRATEGY_A),
+        (None, STRATEGY_A),
+    ]
+
+
+def test_forward_monitor_deduplicates_quotes_and_preserves_positions_offline(
+    tmp_path, monkeypatch
+):
+    paper = _paper(tmp_path, monkeypatch)
+    candidate = _candidate(1)
+    for strategy in STRATEGIES:
+        paper.accounts[strategy]["book"].open_short(
+            candidate,
+            margin=0.64,
+            leverage=5,
+            fee_rate=0.001,
+            slippage_bps=5,
+            emergency_stop_roi_pct=5,
+            take_profit_roi_pct=10,
+            fixed_stop_roi_pct=5,
+        )
+    paper.exchange.fetch_calls = []
+    def offline_fetch(symbol):
+        paper.exchange.fetch_calls.append(symbol)
+        raise TimeoutError("public ticker unavailable")
+
+    paper.exchange.fetch_ticker = offline_fetch
+    prices = paper._observed_prices(
+        list(dict.fromkeys(
+            position["symbol"]
+            for account in paper.accounts.values()
+            for position in account["book"].positions()
+        ))
+    )
+
+    assert paper.exchange.fetch_calls == [candidate.symbol]
+    assert prices == {}
+    for account in paper.accounts.values():
+        assert account["book"].positions()[0]["symbol"] == candidate.symbol
+        assert account["runtime"].market_connectivity()["state"] == "OFFLINE"

@@ -1,0 +1,117 @@
+name: GitHub research collection
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: github-research-collection
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-slim
+    timeout-minutes: 8
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Check monthly Actions budget
+        id: budget
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ACTIONS_RESEARCH_MONTHLY_BUDGET_USD: ${{ vars.ACTIONS_RESEARCH_MONTHLY_BUDGET_USD || '9.00' }}
+        run: python -m crypto_short_bot.github_actions_budget
+
+      - name: Restore persisted research database
+        if: steps.budget.outputs.continue == 'true'
+        env:
+          CRYPTO_SHORT_BOT_DATA_DIR: ${{ runner.temp }}/crypto-short-bot-data
+        run: |
+          set -euo pipefail
+          mkdir -p "$CRYPTO_SHORT_BOT_DATA_DIR" "$RUNNER_TEMP/prior-research-state"
+          set +e
+          git ls-remote --exit-code --heads origin research-state >/dev/null 2>&1
+          branch_status=$?
+          set -e
+          if [ "$branch_status" -eq 0 ]; then
+            git fetch --depth=1 origin refs/heads/research-state:refs/remotes/origin/research-state
+            git show FETCH_HEAD:market_pressure.db > "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db"
+            git show FETCH_HEAD:snapshot_manifest.json > "$RUNNER_TEMP/prior-research-state/snapshot_manifest.json"
+            git show FETCH_HEAD:frozen_config.json > "$RUNNER_TEMP/prior-research-state/frozen_config.json"
+            cp "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" "$RUNNER_TEMP/prior-research-state/market_pressure.db"
+            python -c "from crypto_short_bot.github_research_store import verify_snapshot; verify_snapshot('$RUNNER_TEMP/prior-research-state')"
+          elif [ "$branch_status" -eq 2 ]; then
+            echo "No research-state branch exists; starting a separate research database."
+          else
+            echo "::error::Could not determine whether the research-state branch exists."
+            exit "$branch_status"
+          fi
+
+      - name: Install research dependencies
+        if: steps.budget.outputs.continue == 'true'
+        run: python -m pip install --disable-pip-version-check .
+
+      - name: Collect one public BingX research snapshot
+        id: collect
+        if: steps.budget.outputs.continue == 'true'
+        continue-on-error: true
+        env:
+          CRYPTO_SHORT_BOT_DATA_DIR: ${{ runner.temp }}/crypto-short-bot-data
+          LIVE_TRADING_ACTIVATED: "0"
+        run: |
+          python -m crypto_short_bot.github_research_worker \
+            --data-dir "$CRYPTO_SHORT_BOT_DATA_DIR" \
+            --frozen-config deploy/github/frozen_config.json
+
+      - name: Persist verified research snapshot
+        if: always() && steps.budget.outputs.continue == 'true'
+        env:
+          CRYPTO_SHORT_BOT_DATA_DIR: ${{ runner.temp }}/crypto-short-bot-data
+        run: |
+          set -euo pipefail
+          if [ ! -f "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" ] || \
+             [ ! -f "$CRYPTO_SHORT_BOT_DATA_DIR/snapshot_manifest.json" ]; then
+            echo "No complete research database was produced; leaving the last snapshot unchanged."
+            exit 0
+          fi
+          cp "$GITHUB_WORKSPACE/deploy/github/frozen_config.json" \
+            "$CRYPTO_SHORT_BOT_DATA_DIR/frozen_config.json"
+          python -c "from crypto_short_bot.github_research_store import verify_snapshot; verify_snapshot('$CRYPTO_SHORT_BOT_DATA_DIR')"
+
+          publish_dir="$RUNNER_TEMP/research-state-publish"
+          if git show-ref --verify --quiet refs/remotes/origin/research-state; then
+            git worktree add -B research-state "$publish_dir" origin/research-state
+          else
+            git worktree add --orphan research-state "$publish_dir"
+          fi
+          cp "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" "$publish_dir/market_pressure.db"
+          cp "$CRYPTO_SHORT_BOT_DATA_DIR/snapshot_manifest.json" "$publish_dir/snapshot_manifest.json"
+          cp "$CRYPTO_SHORT_BOT_DATA_DIR/frozen_config.json" "$publish_dir/frozen_config.json"
+          git -C "$publish_dir" config user.name "github-actions[bot]"
+          git -C "$publish_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$publish_dir" add -- market_pressure.db snapshot_manifest.json frozen_config.json
+          if ! git -C "$publish_dir" diff --cached --quiet; then
+            git -C "$publish_dir" commit -m "Update public research snapshot"
+            git -C "$publish_dir" push origin research-state
+          fi
+
+      - name: Report collection failure
+        if: always() && steps.budget.outputs.continue == 'true' && steps.collect.outcome == 'failure'
+        run: |
+          echo "::error::BingX collection did not complete successfully. Any verified partial records were persisted when possible."
+          exit 1

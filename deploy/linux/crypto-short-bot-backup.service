@@ -1,0 +1,19 @@
+[Unit]
+Description=Consistent SQLite backups for crypto-short-bot
+RequiresMountsFor=/mnt/crypto-short-bot-backups
+ConditionPathIsMountPoint=/mnt/crypto-short-bot-backups
+
+[Service]
+Type=oneshot
+User=cryptobot
+Group=cryptobot
+WorkingDirectory=/opt/crypto-short-bot
+Environment=CRYPTO_SHORT_BOT_DATA_DIR=/var/lib/crypto-short-bot/data
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/crypto-short-bot/.venv/bin/python -m crypto_short_bot.backup_databases --output-dir /mnt/crypto-short-bot-backups
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/crypto-short-bot /mnt/crypto-short-bot-backups
