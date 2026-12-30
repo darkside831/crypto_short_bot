@@ -66,6 +66,12 @@ with positions_tab:
                 "Exit reason": item["exit_reason"] or "Not recorded",
                 "Gross P&L": item["gross_pnl"],
                 "Estimated expenses": item["estimated_expenses"],
+                "Funding status": item["funding_status"] or "UNAVAILABLE",
+                "Missing funding settlements": (
+                    item["funding_missing_settlement_count"]
+                    if item["funding_missing_settlement_count"] is not None
+                    else "Unknown"
+                ),
             }
             for item in trades
         ]
@@ -168,6 +174,20 @@ with accounting_tab:
         f"${funding:+.6f}",
         help="Positive means paid; negative means received.",
     )
+    funding_statuses = set(
+        str(status)
+        for status in summary["funding_status_by_trade"].values()
+        if status
+    )
+    if funding_statuses and all(
+        status.startswith("VERIFIED") or status.startswith("ESTIMATED_CONFIRMED")
+        for status in funding_statuses
+    ):
+        st.success("GREEN: FUNDING VERIFIED OR CONFIRMED")
+    elif any("INCOMPLETE" in status or "UNAVAILABLE" in status for status in funding_statuses):
+        st.error("RED: FUNDING UNAVAILABLE OR INCOMPLETE")
+    else:
+        st.warning("YELLOW: FUNDING ESTIMATED")
     cols[1].metric(
         "Reinvested profits",
         f"${summary['reinvested_profits_reconstructed']:.6f}",

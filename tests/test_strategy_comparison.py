@@ -13,6 +13,7 @@ from crypto_short_bot.strategy_comparison import (
     STRATEGY_A,
     STRATEGY_B,
     VARIANT_D,
+    _validate_funding_interval,
     _simulate_signal_replay,
     _prepare_backtest_signals,
     _bootstrap_daily_difference,
@@ -33,6 +34,20 @@ WEIGHTS = {
     "rsi": 10,
     "volume": 10,
 }
+
+
+def test_historical_funding_rejects_missing_settlement_interval():
+    validated, missing = _validate_funding_interval(
+        [
+            {"timestamp": 28_800_000, "fundingRate": 0.0001},
+            {"timestamp": 86_400_000, "fundingRate": -0.0001},
+        ],
+        0,
+        86_400_000,
+    )
+
+    assert validated is None
+    assert missing
 
 
 def _candles(count=100):

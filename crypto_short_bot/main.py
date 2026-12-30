@@ -557,14 +557,19 @@ def run(
                             cost_data = exchange.fetch_recent_fees_and_funding(
                                 prior_live_position["symbol"]
                             )
-                            pnl = calculate_realized_net_pnl(
-                                margin=float(prior_live_position["margin"]),
-                                entry_price=float(prior_live_position["entry_price"]),
-                                exit_price=exit_price,
-                                leverage=5.0,
-                                entry_fee=0.0,
-                                exit_fee=float(cost_data["fees"]),
-                                funding_paid=float(cost_data["funding"]),
+                            funding_known = cost_data.get("funding") is not None
+                            pnl = (
+                                calculate_realized_net_pnl(
+                                    margin=float(prior_live_position["margin"]),
+                                    entry_price=float(prior_live_position["entry_price"]),
+                                    exit_price=exit_price,
+                                    leverage=5.0,
+                                    entry_fee=0.0,
+                                    exit_fee=float(cost_data["fees"]),
+                                    funding_paid=float(cost_data["funding"]),
+                                )
+                                if funding_known
+                                else None
                             )
                             history_rowid = history.record(
                                 prior_live_position["symbol"],
@@ -572,12 +577,13 @@ def run(
                                 float(prior_live_position["entry_price"]),
                                 exit_price,
                                 fees=float(cost_data["fees"]),
-                                funding=float(cost_data["funding"]),
+                                funding=cost_data.get("funding"),
                             )
-                            risk.record_closed_trade(
-                                pnl,
-                                history_rowid=history_rowid,
-                            )
+                            if pnl is not None:
+                                risk.record_closed_trade(
+                                    pnl,
+                                    history_rowid=history_rowid,
+                                )
                             if controlled_live_test and controlled is not None:
                                 controlled.mark_finished()
                         runtime.update_status("running", "live", "position closed", "")

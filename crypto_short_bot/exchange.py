@@ -5,6 +5,7 @@ import random
 import sqlite3
 import threading
 import time
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +14,105 @@ try:
     import ccxt
 except ImportError:
     ccxt = None
+
+
+def normalize_funding_history(
+    symbol: str,
+    rows: list[dict],
+    entry_ms: int,
+    exit_ms: int,
+    *,
+    interval_ms: int | None = None,
+) -> dict:
+    """Validate public funding-rate rows for an exposure interval."""
+    if exit_ms <= entry_ms:
+        return {
+            "amount": 0.0,
+            "status": "NOT_APPLICABLE",
+            "source": "confirmed no funding exposure",
+            "coverage": {
+                "rows": 0,
+                "settlement_count": 0,
+                "missing_count": 0,
+                "missing_timestamps_ms": [],
+                "first_timestamp_ms": None,
+                "last_timestamp_ms": None,
+                "expected_timestamps_ms": [],
+            },
+        }
+
+    normalized: dict[int, float] = {}
+    malformed = False
+    duplicates = False
+    for row in rows or []:
+        timestamp = row.get("timestamp") if isinstance(row, dict) else None
+        rate = row.get("fundingRate") if isinstance(row, dict) else None
+        if timestamp is None or rate is None:
+            malformed = True
+            continue
+        try:
+            timestamp_ms = int(timestamp)
+            rate_value = float(rate)
+        except (TypeError, ValueError, OverflowError):
+            malformed = True
+            continue
+        if not math.isfinite(rate_value):
+            malformed = True
+            continue
+        if timestamp_ms in normalized and normalized[timestamp_ms] != rate_value:
+            duplicates = True
+        normalized[timestamp_ms] = rate_value
+
+    timestamps = sorted(normalized)
+    in_range = [timestamp for timestamp in timestamps if entry_ms < timestamp <= exit_ms]
+
+    if interval_ms is None and len(in_range) >= 2:
+        gaps = sorted(set(
+            b - a for a, b in zip(in_range, in_range[1:])
+        ))
+        if len(gaps) == 1 and gaps[0] > 0:
+            interval_ms = gaps[0]
+
+    expected: list[int] = []
+    if interval_ms is not None and interval_ms > 0:
+        first = ((entry_ms // interval_ms) + 1) * interval_ms
+        expected = list(range(first, exit_ms + 1, interval_ms))
+
+    missing = [timestamp for timestamp in expected if timestamp not in normalized]
+    complete = (
+        bool(in_range)
+        and not malformed
+        and not duplicates
+        and (not expected or not missing)
+    )
+
+    coverage = {
+        "rows": len(in_range),
+        "settlement_count": len(in_range),
+        "missing_count": len(missing),
+        "missing_timestamps_ms": missing,
+        "first_timestamp_ms": in_range[0] if in_range else None,
+        "last_timestamp_ms": in_range[-1] if in_range else None,
+        "expected_timestamps_ms": expected,
+    }
+    if not complete:
+        return {
+            "amount": None,
+            "status": "INCOMPLETE",
+            "source": "incomplete public funding-rate history",
+            "coverage": coverage,
+        }
+
+    return {
+        "amount": None,
+        "status": "UNVERIFIED",
+        "source": "normalizer requires settlement notional; no cash calculated",
+        "coverage": coverage,
+        "rates": {
+            timestamp: normalized[timestamp]
+            for timestamp in in_range
+        },
+    }
 
 
 def _permission_flag(payload: object, accepted_names: set[str]) -> bool | None:
@@ -468,7 +568,8 @@ class ExchangeClient:
         limit: int = 100,
     ) -> dict:
         fees = 0.0
-        funding = 0.0
+        funding = None
+        funding_status = "UNAVAILABLE"
         method = getattr(self.exchange, "fetch_my_trades", None)
         if callable(method):
             trades = method(symbol, limit=limit) if symbol else method(limit=limit)
@@ -479,11 +580,35 @@ class ExchangeClient:
         method = getattr(self.exchange, "fetch_funding_history", None)
         if callable(method):
             rows = method(symbol, limit=limit) if symbol else method(limit=limit)
-            funding = sum(
-                float(row.get("amount") or row.get("cost") or 0)
-                for row in rows
-            )
-        return {"fees": fees, "funding": funding}
+            usable = []
+            duplicate_ids = set()
+            for row in rows or []:
+                amount = row.get("amount")
+                if amount is None:
+                    amount = row.get("cost")
+                if amount is None:
+                    continue
+                try:
+                    value = float(amount)
+                except (TypeError, ValueError):
+                    continue
+                row_id = row.get("id") or row.get("timestamp")
+                if row_id is not None:
+                    if row_id in duplicate_ids:
+                        continue
+                    duplicate_ids.add(row_id)
+                usable.append(value)
+            if rows is not None:
+                funding = sum(usable) if usable else 0.0
+                funding_status = "VERIFIED" if usable or len(rows) == 0 else "INCOMPLETE"
+                if len(rows) == 0:
+                    funding = None
+                    funding_status = "INCOMPLETE"
+        return {
+            "fees": fees,
+            "funding": funding,
+            "funding_status": funding_status,
+        }
 
     def estimate_paper_funding(
         self,
@@ -496,12 +621,16 @@ class ExchangeClient:
         if not callable(method):
             return {
                 "amount": None,
+                "status": "UNAVAILABLE",
                 "source": "unavailable: exchange has no funding-rate history method",
+                "coverage": {},
             }
         if not entry_at:
             return {
                 "amount": None,
+                "status": "UNAVAILABLE",
                 "source": "unavailable: legacy position has no entry timestamp",
+                "coverage": {},
             }
         try:
             entry = datetime.fromisoformat(entry_at.replace("Z", "+00:00"))
@@ -512,31 +641,99 @@ class ExchangeClient:
                 exit_time = exit_time.replace(tzinfo=timezone.utc)
             since = int(entry.timestamp() * 1000)
             until = int(exit_time.timestamp() * 1000)
-            rows = method(symbol, since=since, limit=1000)
-            funding = 0.0
-            matched = 0
-            for row in rows:
-                timestamp = row.get("timestamp")
-                rate = row.get("fundingRate")
-                if timestamp is None or rate is None:
-                    return {
-                        "amount": None,
-                        "source": "unavailable: funding history omitted a timestamp or rate",
-                    }
-                if since < int(timestamp) <= until:
-                    # Positive rates are received by shorts; negative rates are paid.
-                    funding -= float(notional) * float(rate)
-                    matched += 1
+            if notional <= 0 or until <= since:
+                return {
+                    "amount": 0.0,
+                    "status": "NOT_APPLICABLE",
+                    "source": "confirmed no funding exposure",
+                    "coverage": {
+                        "rows": 0,
+                        "settlement_count": 0,
+                        "missing_count": 0,
+                        "missing_timestamps_ms": [],
+                        "first_timestamp_ms": None,
+                        "last_timestamp_ms": None,
+                        "expected_timestamps_ms": [],
+                    },
+                }
+
+            interval_ms = None
+            fetch_current = getattr(self.exchange, "fetch_funding_rate", None)
+            if callable(fetch_current):
+                try:
+                    current = fetch_current(symbol)
+                    interval = current.get("interval")
+                    if isinstance(interval, str) and interval.endswith("h"):
+                        interval_ms = int(float(interval[:-1]) * 3_600_000)
+                except Exception:
+                    interval_ms = None
+
+            rows = []
+            cursor = since
+            for _ in range(100):
+                page = method(
+                    symbol,
+                    since=cursor,
+                    limit=1000,
+                    params={"until": until},
+                )
+                if not page:
+                    break
+                rows.extend(page)
+                page_timestamps = [
+                    int(row["timestamp"])
+                    for row in page
+                    if row.get("timestamp") is not None
+                ]
+                if not page_timestamps:
+                    break
+                next_cursor = max(page_timestamps) + 1
+                if next_cursor <= cursor or next_cursor > until:
+                    break
+                cursor = next_cursor
+                if len(page) < 1000:
+                    break
+
+            normalized = normalize_funding_history(
+                symbol,
+                rows,
+                since,
+                until,
+                interval_ms=interval_ms,
+            )
+            if normalized["status"] == "INCOMPLETE":
+                return normalized
+
+            rates = normalized.get("rates", {})
+            matched = len(rates)
+            funding = sum(
+                -float(notional) * float(rate)
+                for rate in rates.values()
+            )
+            if matched == 0:
+                return {
+                    "amount": None,
+                    "status": "INCOMPLETE",
+                    "source": "incomplete public funding-rate history",
+                    "coverage": normalized["coverage"],
+                }
+            status = (
+                "ESTIMATED_CONFIRMED_ZERO"
+                if all(abs(float(rate)) <= 1e-12 for rate in rates.values())
+                else "ESTIMATED_CONFIRMED_COST"
+            )
             return {
                 "amount": funding,
-                "source": (
-                    f"public funding history estimate ({matched} settlement events)"
-                ),
+                "status": status,
+                "source": f"public funding-rate history estimate ({matched} settlement events)",
+                "coverage": normalized["coverage"],
             }
         except Exception as exc:
             return {
                 "amount": None,
+                "status": "UNAVAILABLE",
                 "source": f"unavailable: {type(exc).__name__}",
+                "coverage": {},
             }
 
     def perpetuals_supported(self) -> bool:

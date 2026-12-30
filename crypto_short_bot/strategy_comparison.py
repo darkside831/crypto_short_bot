@@ -9,6 +9,47 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+
+
+def _validate_funding_interval(
+    rows: list[dict],
+    since_ms: int,
+    until_ms: int,
+) -> tuple[list[dict] | None, list[int]]:
+    """Dedupe funding rows and reject missing settlement intervals."""
+    unique: dict[int, float] = {}
+    conflicting_duplicate = False
+    for row in rows:
+        timestamp = int(row["timestamp"])
+        rate = float(row["fundingRate"])
+        if timestamp in unique and unique[timestamp] != rate:
+            conflicting_duplicate = True
+        unique[timestamp] = rate
+    timestamps = sorted(
+        timestamp
+        for timestamp in unique
+        if since_ms < timestamp <= until_ms
+    )
+    if conflicting_duplicate or len(timestamps) < 2:
+        return None, timestamps
+    gaps = sorted(set(
+        b - a for a, b in zip(timestamps, timestamps[1:])
+    ))
+    if len(gaps) != 1 or gaps[0] <= 0:
+        return None, timestamps
+    interval_ms = gaps[0]
+    expected = list(range(
+        ((since_ms // interval_ms) + 1) * interval_ms,
+        until_ms + 1,
+        interval_ms,
+    ))
+    missing = [timestamp for timestamp in expected if timestamp not in unique]
+    if missing:
+        return None, missing
+    return [
+        {"timestamp": timestamp, "fundingRate": unique[timestamp]}
+        for timestamp in timestamps
+    ], []
 from .indicators import ema, macd, rsi
 
 from .bearish_continuation import btc_bearish_context, score_bearish_continuation
@@ -1717,7 +1758,17 @@ def run_directional_research(
                         cursor = next_cursor
                         if len(page) < 1000:
                             break
-                    funding[symbol] = rates
+                    validated, missing = _validate_funding_interval(
+                        rates, since, until
+                    )
+                    if validated is None:
+                        funding_errors[symbol] = (
+                            "EMPTY_OR_INCOMPLETE_FUNDING_HISTORY"
+                            if not missing
+                            else f"MISSING_FUNDING_SETTLEMENTS:{len(missing)}"
+                        )
+                    else:
+                        funding[symbol] = validated
                 except Exception as exc:
                     funding_errors[symbol] = type(exc).__name__
         else:
@@ -2131,7 +2182,17 @@ def run_comparison(
                     cursor = next_cursor
                     if len(page) < 1000:
                         break
-                funding[symbol] = rates
+                validated, missing = _validate_funding_interval(
+                    rates, since, until
+                )
+                if validated is None:
+                    funding_errors[symbol] = (
+                        "EMPTY_OR_INCOMPLETE_FUNDING_HISTORY"
+                        if not missing
+                        else f"MISSING_FUNDING_SETTLEMENTS:{len(missing)}"
+                    )
+                else:
+                    funding[symbol] = validated
             except Exception as exc:
                 funding_errors[symbol] = type(exc).__name__
     elif cached_only:
@@ -2394,7 +2455,17 @@ def run_entry_filter_research(
                             cursor = next_cursor
                             if len(page) < 1000:
                                 break
-                        funding[symbol] = rates
+                        validated, missing = _validate_funding_interval(
+                            rates, since, until
+                        )
+                        if validated is None:
+                            funding_errors[symbol] = (
+                                "EMPTY_OR_INCOMPLETE_FUNDING_HISTORY"
+                                if not missing
+                                else f"MISSING_FUNDING_SETTLEMENTS:{len(missing)}"
+                            )
+                        else:
+                            funding[symbol] = validated
                     except Exception as exc:
                         funding_errors[symbol] = type(exc).__name__
         else:

@@ -31,8 +31,13 @@ def estimate_paper_costs(
     exit_fee = exit_notional * fee_rate
     slippage = (entry_notional + exit_notional) * slippage_bps / 10_000.0
     gross_pnl = size * (entry_price - exit_price)
-    estimated_funding = float(funding_paid) if funding_paid is not None else 0.0
-    net_pnl = gross_pnl - entry_fee - exit_fee - slippage - estimated_funding
+    funding_complete = funding_paid is not None
+    estimated_funding = float(funding_paid) if funding_complete else None
+    net_pnl = (
+        gross_pnl - entry_fee - exit_fee - slippage - estimated_funding
+        if funding_complete
+        else None
+    )
     return {
         "gross_pnl": gross_pnl,
         "entry_fee": entry_fee,
@@ -41,12 +46,16 @@ def estimate_paper_costs(
         "funding": funding_paid,
         "estimated_expenses": (
             entry_fee + exit_fee + slippage + estimated_funding
-            if funding_paid is not None
+            if funding_complete
             else None
         ),
         "net_pnl": net_pnl,
         "gross_roi_pct": gross_pnl / margin * 100.0,
-        "net_roi_pct": net_pnl / margin * 100.0,
+        "net_roi_pct": (
+            net_pnl / margin * 100.0
+            if net_pnl is not None
+            else None
+        ),
         "funding_complete": funding_paid is not None,
     }
 
@@ -175,10 +184,18 @@ class PaperPositionMonitor:
             - entry_fee
             - exit_fee
             - costs["slippage"]
-            - (float(funding["amount"]) if funding.get("amount") is not None else 0.0)
+            - (
+                float(funding["amount"])
+                if funding.get("amount") is not None
+                else 0.0
+            )
+            if funding.get("amount") is not None
+            else None
         )
         costs["net_roi_pct"] = (
             costs["net_pnl"] / float(closed_position["margin"]) * 100.0
+            if costs["net_pnl"] is not None
+            else None
         )
         if costs["estimated_expenses"] is not None:
             costs["estimated_expenses"] = (
@@ -205,7 +222,7 @@ class PaperPositionMonitor:
                 float(closed_position["entry_price"]),
                 observed_exit_price,
                 fees=entry_fee + exit_fee,
-                funding=float(funding["amount"] or 0.0),
+                funding=funding.get("amount"),
                 slippage=costs["slippage"],
                 trade_id=trade_id,
                 closed_at=closed_at,
@@ -234,26 +251,38 @@ class PaperPositionMonitor:
                 net_roi_pct=costs["net_roi_pct"],
                 expense_source=expense_source,
                 funding_source=funding.get("source"),
+                funding_status=funding.get("status"),
+                funding_settlement_count=(
+                    funding.get("coverage", {}).get("settlement_count")
+                ),
+                funding_missing_settlement_count=(
+                    funding.get("coverage", {}).get("missing_count")
+                ),
             )
-            self.risk.record_closed_trade(
-                costs["net_pnl"],
-                event_id=trade_id,
-                history_rowid=history_rowid,
-                closed_at=closed_at,
-            )
+            if costs["net_pnl"] is not None:
+                self.risk.record_closed_trade(
+                    costs["net_pnl"],
+                    event_id=trade_id,
+                    history_rowid=history_rowid,
+                    closed_at=closed_at,
+                )
             self.broker.close_position(trade_id)
         funding_note = (
             f"Funding estimate {funding['amount']:.8f} USDT."
             if funding.get("amount") is not None
             else f"Funding estimate unavailable: {funding.get('source', 'unknown')}."
         )
+        net_note = (
+            "net P/L unknown until funding coverage is complete"
+            if costs["net_pnl"] is None
+            else f"estimated net P/L {costs['net_pnl']:.6f}"
+        )
         self.runtime.update_status(
             "running",
             "paper",
             (
                 f"{exit_reason} triggered at {stop_trigger_price}; observed exit "
-                f"{observed_exit_price}; estimated net P/L {costs['net_pnl']:.6f}. "
-                f"{funding_note}"
+                f"{observed_exit_price}; {net_note}. {funding_note}"
             ),
             "",
         )

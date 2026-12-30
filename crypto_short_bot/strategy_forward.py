@@ -569,7 +569,11 @@ class _PortfolioBook:
                         float(costs["entry_fee"]) + float(costs["exit_fee"]),
                         float(costs["slippage"]),
                         costs.get("funding"),
-                        float(costs["net_pnl"]),
+                        (
+                            float(costs["net_pnl"])
+                            if costs.get("net_pnl") is not None
+                            else None
+                        ),
                         costs.get("estimated_expenses"),
                     ),
                 )
@@ -1343,6 +1347,8 @@ class StrategyForwardPaper:
                 float(funding["amount"])
                 if funding.get("amount") is not None else 0.0
             )
+            if funding.get("amount") is not None
+            else None
         )
         costs["estimated_expenses"] = (
             costs["entry_fee"]
@@ -1510,10 +1516,18 @@ class StrategyForwardPaper:
             - entry_fee
             - exit_fee
             - costs["slippage"]
-            - (float(funding["amount"]) if funding.get("amount") is not None else 0.0)
+            - (
+                float(funding["amount"])
+                if funding.get("amount") is not None
+                else 0.0
+            )
+            if funding.get("amount") is not None
+            else None
         )
         costs["net_roi_pct"] = (
             costs["net_pnl"] / float(position["margin"]) * 100.0
+            if costs["net_pnl"] is not None
+            else None
         )
         if costs["estimated_expenses"] is not None:
             costs["estimated_expenses"] = (
@@ -1525,7 +1539,7 @@ class StrategyForwardPaper:
             float(position["entry_price"]),
             exit_price,
             fees=entry_fee + exit_fee,
-            funding=float(funding["amount"] or 0.0),
+            funding=funding.get("amount"),
             slippage=costs["slippage"],
             trade_id=position_id,
             closed_at=closed_at,
@@ -1553,13 +1567,21 @@ class StrategyForwardPaper:
                 f"configured slippage {position['entry_slippage_bps']:g} bps per side"
             ),
             funding_source=funding.get("source"),
+            funding_status=funding.get("status"),
+            funding_settlement_count=(
+                funding.get("coverage", {}).get("settlement_count")
+            ),
+            funding_missing_settlement_count=(
+                funding.get("coverage", {}).get("missing_count")
+            ),
         )
-        risk.record_closed_trade(
-            costs["net_pnl"],
-            event_id=position_id,
-            history_rowid=rowid,
-            closed_at=closed_at,
-        )
+        if costs["net_pnl"] is not None:
+            risk.record_closed_trade(
+                costs["net_pnl"],
+                event_id=position_id,
+                history_rowid=rowid,
+                closed_at=closed_at,
+            )
         book.close_position(position_id)
         account["runtime"].update_status(
             "running",

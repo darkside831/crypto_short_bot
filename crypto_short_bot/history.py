@@ -29,6 +29,9 @@ _TRADE_COLUMNS = {
     "net_roi_pct": "REAL",
     "expense_source": "TEXT",
     "funding_source": "TEXT",
+    "funding_status": "TEXT",
+    "funding_settlement_count": "INTEGER",
+    "funding_missing_settlement_count": "INTEGER",
 }
 
 
@@ -71,11 +74,11 @@ class TradeHistory:
     def record(
         self,
         symbol: str,
-        net_pnl: float,
+        net_pnl: float | None,
         entry: float,
         exit_price: float,
         fees: float = 0.0,
-        funding: float = 0.0,
+        funding: float | None = 0.0,
         slippage: float = 0.0,
         *,
         trade_id: str | None = None,
@@ -101,6 +104,9 @@ class TradeHistory:
         net_roi_pct: float | None = None,
         expense_source: str | None = None,
         funding_source: str | None = None,
+        funding_status: str | None = None,
+        funding_settlement_count: int | None = None,
+        funding_missing_settlement_count: int | None = None,
     ) -> int:
         trade_id = trade_id or str(uuid.uuid4())
         signals_json = (
@@ -111,11 +117,11 @@ class TradeHistory:
         values = (
             closed_at or _utc_now(),
             symbol,
-            float(net_pnl),
+            None if net_pnl is None else float(net_pnl),
             float(entry),
             float(exit_price),
             float(fees),
-            float(funding),
+            None if funding is None else float(funding),
             float(slippage),
             trade_id,
             entry_at,
@@ -139,6 +145,9 @@ class TradeHistory:
             net_roi_pct,
             expense_source,
             funding_source,
+            funding_status,
+            funding_settlement_count,
+            funding_missing_settlement_count,
         )
         with self.connection:
             self.connection.execute(
@@ -149,9 +158,10 @@ class TradeHistory:
                 "max_favorable_excursion, max_adverse_excursion, gross_pnl, "
                 "estimated_entry_fee, estimated_exit_fee, estimated_slippage, "
                 "estimated_funding, estimated_expenses, gross_roi_pct, net_roi_pct, "
-                "expense_source, funding_source) "
+                "expense_source, funding_source, funding_status, "
+                "funding_settlement_count, funding_missing_settlement_count) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ",
                 values,
             )
             row = self.connection.execute(
@@ -174,8 +184,9 @@ class TradeHistory:
             "estimated_entry_fee, estimated_exit_fee, estimated_funding, "
             "estimated_slippage FROM trades"
         ).fetchall()
-        wins = sum(row[0] > 0 for row in rows)
-        losses = sum(row[0] < 0 for row in rows)
+        known_pnl = [row[0] for row in rows if row[0] is not None]
+        wins = sum(value > 0 for value in known_pnl)
+        losses = sum(value < 0 for value in known_pnl)
         total = len(rows)
         expense_rows = [row for row in rows if row[2] is not None]
         fee_rows = [
@@ -185,23 +196,23 @@ class TradeHistory:
         gross_rows = [row for row in rows if row[1] is not None]
         gross_profit = sum(max(float(row[1]), 0.0) for row in gross_rows)
         gross_loss = sum(abs(min(float(row[1]), 0.0)) for row in gross_rows)
-        net_profit = sum(max(float(row[0]), 0.0) for row in rows)
-        net_loss = sum(abs(min(float(row[0]), 0.0)) for row in rows)
+        net_profit = sum(max(float(value), 0.0) for value in known_pnl)
+        net_loss = sum(abs(min(float(value), 0.0)) for value in known_pnl)
         return {
             "total_trades": total,
             "winning_trades": wins,
             "losing_trades": losses,
             "win_rate": 100 * wins / total if total else 0.0,
             "average_net_profit": (
-                sum(row[0] for row in rows if row[0] > 0) / wins if wins else 0.0
+                sum(value for value in known_pnl if value > 0) / wins if wins else 0.0
             ),
             "average_net_loss": (
-                sum(row[0] for row in rows if row[0] < 0) / losses
+                sum(value for value in known_pnl if value < 0) / losses
                 if losses
                 else 0.0
             ),
             "gross_pnl": sum(float(row[1]) for row in gross_rows),
-            "net_pnl": sum(float(row[0]) for row in rows),
+            "net_pnl": sum(float(value) for value in known_pnl),
             "net_profit": net_profit,
             "net_loss": net_loss,
             "gross_profit": gross_profit,
@@ -236,7 +247,8 @@ class TradeHistory:
             "stop_triggered_at, stop_trigger_price, observed_exit_price, max_favorable_excursion, "
             "max_adverse_excursion, gross_pnl, estimated_entry_fee, estimated_exit_fee, "
             "estimated_slippage, estimated_funding, estimated_expenses, gross_roi_pct, "
-            "net_roi_pct, expense_source, funding_source "
+            "net_roi_pct, expense_source, funding_source, funding_status, "
+            "funding_settlement_count, funding_missing_settlement_count "
             "FROM trades ORDER BY closed_at DESC, rowid DESC LIMIT ?",
             (max(1, int(limit)),),
         ).fetchall()
@@ -247,7 +259,8 @@ class TradeHistory:
             "max_favorable_excursion", "max_adverse_excursion", "gross_pnl",
             "estimated_entry_fee", "estimated_exit_fee", "estimated_slippage",
             "estimated_funding", "estimated_expenses", "gross_roi_pct",
-            "net_roi_pct", "expense_source", "funding_source",
+            "net_roi_pct", "expense_source", "funding_source", "funding_status",
+            "funding_settlement_count", "funding_missing_settlement_count",
         )
         result = []
         for row in rows:

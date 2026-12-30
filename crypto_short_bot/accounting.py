@@ -53,7 +53,8 @@ def reconcile_paper_account(
             "closed_at", "symbol", "net_pnl", "entry", "exit", "trade_id",
             "gross_pnl", "estimated_entry_fee", "estimated_exit_fee",
             "estimated_slippage", "estimated_funding", "estimated_expenses",
-            "expense_source", "funding_source",
+            "expense_source", "funding_source", "funding_status",
+            "funding_settlement_count", "funding_missing_settlement_count",
         )
         selected = [
             f'"{field}"' if field in trade_columns else f'NULL AS "{field}"'
@@ -133,6 +134,9 @@ def reconcile_paper_account(
         slippage = _number(row, "estimated_slippage")
         funding = _number(row, "estimated_funding")
         expenses = _number(row, "estimated_expenses")
+        funding_status = row["funding_status"]
+        funding_settlement_count = _number(row, "funding_settlement_count")
+        funding_missing_count = _number(row, "funding_missing_settlement_count")
         rowid = int(row["accounting_rowid"])
         trade_id = row["trade_id"]
 
@@ -204,6 +208,17 @@ def reconcile_paper_account(
                 "estimated_funding_paid_positive_received_negative": funding,
                 "estimated_total_expenses": expenses,
                 "recorded_net_realized_pnl": net,
+                "funding_status": funding_status,
+                "funding_settlement_count": (
+                    int(funding_settlement_count)
+                    if funding_settlement_count is not None
+                    else None
+                ),
+                "funding_missing_settlement_count": (
+                    int(funding_missing_count)
+                    if funding_missing_count is not None
+                    else None
+                ),
                 "gross_and_cost_breakdown_complete": (
                     gross is not None
                     and entry_fee is not None
@@ -339,6 +354,14 @@ def reconcile_paper_account(
             "estimated_slippage_known_trade_count": slippage_known_count,
             "estimated_funding_paid_positive_received_negative": estimated_funding,
             "funding_known_trade_count": funding_known_count,
+            "funding_status_by_trade": {
+                str(item["record"]): item["funding_status"]
+                for item in per_trade
+            },
+            "funding_missing_settlement_trade_count": sum(
+                bool(item["funding_missing_settlement_count"])
+                for item in per_trade
+            ),
             "estimated_expenses_complete_trade_count": expense_complete_count,
             "estimated_expenses_unknown_trade_count": len(trades) - expense_complete_count,
             "actual_exchange_reported_costs_available": False,

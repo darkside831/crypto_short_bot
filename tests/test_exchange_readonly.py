@@ -1,6 +1,44 @@
 from crypto_short_bot.exchange import ExchangeClient
 
 
+def test_funding_normalizer_empty_history_is_incomplete_not_zero():
+    from crypto_short_bot.exchange import normalize_funding_history
+
+    result = normalize_funding_history(
+        "BTC/USDT:USDT",
+        [],
+        0,
+        28_800_000,
+        interval_ms=28_800_000,
+    )
+
+    assert result["status"] == "INCOMPLETE"
+    assert result["amount"] is None
+    assert result["coverage"]["rows"] == 0
+    assert result["coverage"]["missing_count"] == 1
+
+
+def test_funding_normalizer_deduplicates_records_and_reports_missing_interval():
+    from crypto_short_bot.exchange import normalize_funding_history
+
+    result = normalize_funding_history(
+        "BTC/USDT:USDT",
+        [
+            {"timestamp": 28_800_000, "fundingRate": 0.0001},
+            {"timestamp": 28_800_000, "fundingRate": 0.0001},
+            {"timestamp": 57_600_000, "fundingRate": -0.0001},
+        ],
+        0,
+        86_400_000,
+        interval_ms=28_800_000,
+    )
+
+    assert result["status"] == "INCOMPLETE"
+    assert result["amount"] is None
+    assert result["coverage"]["settlement_count"] == 2
+    assert result["coverage"]["missing_count"] == 1
+
+
 class ReadOnlyExchange:
     apiKey = "api-key-value"
     secret = "api-secret-value"
@@ -104,6 +142,30 @@ def test_mainnet_client_uses_ccxt_credentials_without_demo_variables(
     assert created["apiKey"] == "main-key"
     assert created["secret"] == "main-secret"
     assert created["options"]["defaultType"] == "swap"
+
+
+def test_paper_funding_empty_response_is_unknown(monkeypatch):
+    client = ExchangeClient.__new__(ExchangeClient)
+
+    class FundingExchange:
+        def fetch_funding_rate_history(self, *_args, **_kwargs):
+            return []
+
+        def fetch_funding_rate(self, _symbol):
+            return {"interval": "8h"}
+
+    client.exchange = FundingExchange()
+
+    result = client.estimate_paper_funding(
+        "BTC/USDT:USDT",
+        "2026-01-01T00:00:00+00:00",
+        "2026-01-02T00:00:00+00:00",
+        100.0,
+    )
+
+    assert result["amount"] is None
+    assert result["status"] == "INCOMPLETE"
+    assert result["coverage"]["rows"] == 0
 
 
 def test_exchange_retries_transient_failures_with_bounded_jitter(

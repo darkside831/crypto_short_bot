@@ -69,3 +69,30 @@ def test_profit_factor_uses_net_pnl_and_keeps_gross_factor_separate(tmp_path):
     assert stats["net_loss"] == 0.5
     assert stats["profit_factor"] == 0.4
     assert stats["gross_profit_factor"] == 5.0
+
+
+def test_unknown_funding_trade_preserves_unknown_net_pnl(tmp_path):
+    history = TradeHistory(tmp_path / "unknown-funding.db")
+    history.record(
+        "BTC/USDT:USDT",
+        None,
+        100,
+        99,
+        gross_pnl=0.4,
+        estimated_entry_fee=0.04,
+        estimated_exit_fee=0.0396,
+        estimated_slippage=0.0398,
+        estimated_funding=None,
+        estimated_expenses=None,
+        funding_status="INCOMPLETE",
+        funding_missing_settlement_count=2,
+    )
+
+    trade = history.recent()[0]
+    stats = history.statistics()
+
+    assert trade["net_pnl"] is None
+    assert trade["funding_status"] == "INCOMPLETE"
+    assert trade["funding_missing_settlement_count"] == 2
+    assert stats["total_trades"] == 1
+    assert stats["net_pnl"] == 0
