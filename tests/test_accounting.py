@@ -1,5 +1,7 @@
 import sqlite3
 
+import pytest
+
 from crypto_short_bot.accounting import reconcile_paper_account
 from crypto_short_bot.history import TradeHistory
 
@@ -127,3 +129,60 @@ def test_marks_recorded_balance_mismatch_red(tmp_path):
         ]
         == 2.0
     )
+
+
+def test_provisional_trade_applies_known_losses_but_not_wins_or_profit_allocation(tmp_path):
+    path = tmp_path / "provisional-account.db"
+    trades = [
+        {
+            "symbol": "BTC/USDT:USDT",
+            "net_pnl": None,
+            "entry": 100.0,
+            "exit_price": 101.0,
+            "trade_id": "unresolved-loss",
+            "closed_at": "2026-01-01T00:00:01+00:00",
+            "gross_pnl": -0.5,
+            "estimated_entry_fee": 0.02,
+            "estimated_exit_fee": 0.02,
+            "estimated_slippage": 0.01,
+            "estimated_funding": None,
+            "estimated_expenses": None,
+            "known_trading_pnl": -0.55,
+            "funding_adjustment": None,
+            "funding_status": "UNAVAILABLE",
+            "accounting_status": "PROVISIONAL_FUNDING_UNKNOWN",
+        },
+        {
+            "symbol": "ETH/USDT:USDT",
+            "net_pnl": None,
+            "entry": 100.0,
+            "exit_price": 99.0,
+            "trade_id": "unresolved-win",
+            "closed_at": "2026-01-01T00:00:02+00:00",
+            "gross_pnl": 0.5,
+            "estimated_entry_fee": 0.02,
+            "estimated_exit_fee": 0.02,
+            "estimated_slippage": 0.01,
+            "estimated_funding": None,
+            "estimated_expenses": None,
+            "known_trading_pnl": 0.45,
+            "funding_adjustment": None,
+            "funding_status": "INCOMPLETE",
+            "accounting_status": "PROVISIONAL_FUNDING_UNKNOWN",
+        },
+    ]
+    _account_db(path, trades, active=99.45, saved=0.0)
+
+    report = reconcile_paper_account(
+        path,
+        starting_capital=100.0,
+        maximum_active_capital=200.0,
+    )
+
+    assert report["status"] == "INCOMPLETE DATA"
+    assert report["summary"]["provisional_accounting_trade_count"] == 2
+    assert report["summary"]["provisional_known_trading_pnl_total"] == pytest.approx(-0.1)
+    assert report["summary"]["provisional_losses_applied_to_active_capital"] == pytest.approx(-0.55)
+    assert report["summary"]["expected_active_capital_before_margin"] == pytest.approx(99.45)
+    assert report["summary"]["final_net_pnl_complete"] is False
+    assert report["summary"]["profit_allocation_matches_database"] is True

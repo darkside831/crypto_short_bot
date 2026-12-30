@@ -137,3 +137,84 @@ def test_missing_persisted_risk_events_fail_closed(tmp_path):
     assert not allowed
     assert "reconciliation" in reason
     assert not risk.status()["reconciled"]
+
+
+def test_duplicate_provisional_settlement_does_not_apply_loss_twice(tmp_path):
+    database = tmp_path / "duplicate-provisional.db"
+    history = TradeHistory(database)
+    risk = RiskManager(CONFIG, database)
+    rowid = history.record(
+        "BTC/USDT:USDT",
+        None,
+        100,
+        101,
+        known_trading_pnl=-0.6,
+        closed_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+    for _ in range(2):
+        risk.record_provisional_closed_trade(
+            -0.6,
+            event_id="same-provisional-trade",
+            history_rowid=rowid,
+        )
+
+    assert risk.active_capital == 7.4
+    assert risk.daily_realized_pnl == -0.6
+    assert risk.consecutive_losses == 1
+    assert risk.connection.execute(
+        "SELECT COUNT(*) FROM risk_events WHERE history_rowid=?",
+        (rowid,),
+    ).fetchone()[0] == 1
+
+
+def test_known_provisional_loss_counts_toward_loss_limit(tmp_path):
+    config = {**CONFIG, "daily_loss_limit_pct": 5.0}
+    database = tmp_path / "provisional-loss-limit.db"
+    history = TradeHistory(database)
+    risk = RiskManager(config, database)
+    rowid = history.record(
+        "BTC/USDT:USDT",
+        None,
+        100,
+        102,
+        known_trading_pnl=-0.5,
+        closed_at=datetime.now(timezone.utc).isoformat(),
+    )
+    risk.record_provisional_closed_trade(
+        -0.5,
+        event_id="provisional-loss-limit",
+        history_rowid=rowid,
+    )
+
+    assert risk.daily_loss_limit_reached
+    assert risk.daily_realized_pnl == -0.5
+    assert not risk.can_enter()[0]
+
+
+def test_consecutive_unknown_funding_losses_still_trigger_streak_pause(tmp_path):
+    database = tmp_path / "provisional-loss-streak.db"
+    history = TradeHistory(database)
+    risk = RiskManager(CONFIG, database)
+
+    for index in range(3):
+        closed_at = datetime.now(timezone.utc).isoformat()
+        rowid = history.record(
+            "BTC/USDT:USDT",
+            None,
+            100,
+            101,
+            known_trading_pnl=-0.1,
+            trade_id=f"unresolved-loss-{index}",
+            closed_at=closed_at,
+        )
+        risk.record_provisional_closed_trade(
+            -0.1,
+            event_id=f"unresolved-loss-{index}",
+            history_rowid=rowid,
+            closed_at=closed_at,
+        )
+
+    assert risk.paused_until is not None
+    assert risk.paused_until > datetime.now(timezone.utc)
+    assert risk.consecutive_losses == 0

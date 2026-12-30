@@ -79,13 +79,6 @@ def normalize_funding_history(
         expected = list(range(first, exit_ms + 1, interval_ms))
 
     missing = [timestamp for timestamp in expected if timestamp not in normalized]
-    complete = (
-        bool(in_range)
-        and not malformed
-        and not duplicates
-        and (not expected or not missing)
-    )
-
     coverage = {
         "rows": len(in_range),
         "settlement_count": len(in_range),
@@ -95,6 +88,21 @@ def normalize_funding_history(
         "last_timestamp_ms": in_range[-1] if in_range else None,
         "expected_timestamps_ms": expected,
     }
+    if interval_ms is not None and not expected and not in_range:
+        return {
+            "amount": 0.0,
+            "status": "NOT_APPLICABLE",
+            "source": "no scheduled funding settlement crossed the exposure interval",
+            "coverage": coverage,
+        }
+    complete = (
+        bool(in_range)
+        and not malformed
+        and not duplicates
+        and interval_ms is not None
+        and not missing
+    )
+
     if not complete:
         return {
             "amount": None,
@@ -105,8 +113,8 @@ def normalize_funding_history(
 
     return {
         "amount": None,
-        "status": "UNVERIFIED",
-        "source": "normalizer requires settlement notional; no cash calculated",
+        "status": "ESTIMATED",
+        "source": "complete public funding-rate history; payment estimated from notional",
         "coverage": coverage,
         "rates": {
             timestamp: normalized[timestamp]
@@ -568,8 +576,6 @@ class ExchangeClient:
         limit: int = 100,
     ) -> dict:
         fees = 0.0
-        funding = None
-        funding_status = "UNAVAILABLE"
         method = getattr(self.exchange, "fetch_my_trades", None)
         if callable(method):
             trades = method(symbol, limit=limit) if symbol else method(limit=limit)
@@ -577,37 +583,14 @@ class ExchangeClient:
                 float(trade.get("fee", {}).get("cost") or 0)
                 for trade in trades
             )
-        method = getattr(self.exchange, "fetch_funding_history", None)
-        if callable(method):
-            rows = method(symbol, limit=limit) if symbol else method(limit=limit)
-            usable = []
-            duplicate_ids = set()
-            for row in rows or []:
-                amount = row.get("amount")
-                if amount is None:
-                    amount = row.get("cost")
-                if amount is None:
-                    continue
-                try:
-                    value = float(amount)
-                except (TypeError, ValueError):
-                    continue
-                row_id = row.get("id") or row.get("timestamp")
-                if row_id is not None:
-                    if row_id in duplicate_ids:
-                        continue
-                    duplicate_ids.add(row_id)
-                usable.append(value)
-            if rows is not None:
-                funding = sum(usable) if usable else 0.0
-                funding_status = "VERIFIED" if usable or len(rows) == 0 else "INCOMPLETE"
-                if len(rows) == 0:
-                    funding = None
-                    funding_status = "INCOMPLETE"
         return {
             "fees": fees,
-            "funding": funding,
-            "funding_status": funding_status,
+            "funding": None,
+            "funding_status": "UNAVAILABLE",
+            "funding_source": (
+                "account funding history requires an authenticated, position-bounded "
+                "request; no payment was inferred from recent history"
+            ),
         }
 
     def estimate_paper_funding(
@@ -717,14 +700,14 @@ class ExchangeClient:
                     "source": "incomplete public funding-rate history",
                     "coverage": normalized["coverage"],
                 }
-            status = (
-                "ESTIMATED_CONFIRMED_ZERO"
-                if all(abs(float(rate)) <= 1e-12 for rate in rates.values())
-                else "ESTIMATED_CONFIRMED_COST"
-            )
             return {
                 "amount": funding,
-                "status": status,
+                "status": "ESTIMATED",
+                "rate_result": (
+                    "ZERO_RATE"
+                    if all(abs(float(rate)) <= 1e-12 for rate in rates.values())
+                    else "NONZERO_RATE"
+                ),
                 "source": f"public funding-rate history estimate ({matched} settlement events)",
                 "coverage": normalized["coverage"],
             }

@@ -23,9 +23,10 @@ CONFIG = {
 
 
 class FakeExchange:
-    def __init__(self, prices):
+    def __init__(self, prices, funding_amount=0.01):
         self.prices = iter(prices)
         self.exchange = self
+        self.funding_amount = funding_amount
 
     def fetch_ticker(self, symbol):
         return {"last": next(self.prices)}
@@ -40,7 +41,18 @@ class FakeExchange:
         exit_at,
         notional,
     ):
-        return {"amount": 0.01, "source": "mock estimate"}
+        return {
+            "amount": self.funding_amount,
+            "status": (
+                "UNAVAILABLE"
+                if self.funding_amount is None
+                else "NOT_APPLICABLE"
+                if self.funding_amount == 0
+                else "ESTIMATED"
+            ),
+            "source": "mock funding response",
+            "coverage": {"settlement_count": 1, "missing_count": 0},
+        }
 
 
 def test_monitor_uses_delayed_observed_price_and_records_costs(tmp_path):
@@ -89,6 +101,34 @@ def test_monitor_uses_delayed_observed_price_and_records_costs(tmp_path):
     assert round(trade["estimated_funding"], 6) == 0.01
     assert round(trade["net_pnl"], 6) == -0.21012
     assert risk.daily_realized_pnl == trade["net_pnl"]
+
+
+def test_confirmed_zero_funding_is_finalized_not_left_unresolved(tmp_path):
+    database = tmp_path / "confirmed-zero-funding.db"
+    history = TradeHistory(database)
+    risk = RiskManager(CONFIG, database)
+    broker = PaperBroker(database)
+    runtime = RuntimeState(database)
+    broker.open_short("BTC/USDT:USDT", 100.0, 8.0, 5, 5.0)
+    monitor = PaperPositionMonitor(
+        CONFIG,
+        FakeExchange([99.0, 99.7, 100.2], funding_amount=0.0),
+        broker,
+        history,
+        risk,
+        runtime,
+        sleep=lambda _seconds: None,
+    )
+
+    assert not monitor.monitor_once()
+    assert monitor.monitor_once()
+    trade = history.recent()[0]
+
+    assert trade["estimated_funding"] == 0.0
+    assert trade["funding_status"] == "NOT_APPLICABLE"
+    assert trade["net_pnl"] is not None
+    assert trade["accounting_status"] == "FINAL_NET"
+    assert risk.daily_realized_pnl == pytest.approx(trade["net_pnl"])
 
 
 def test_pending_stop_and_history_recover_without_duplicate_close(tmp_path):
@@ -142,6 +182,133 @@ def test_unknown_funding_is_not_reported_as_complete_expenses():
     assert costs["gross_pnl"] == 0.4
     assert costs["estimated_expenses"] is None
     assert costs["funding_complete"] is False
+    assert costs["net_pnl"] is None
+    assert costs["net_roi_pct"] is None
+
+
+@pytest.mark.parametrize(
+    ("funding_paid", "expected_net_pnl"),
+    [(0.01, 0.2706), (-0.01, 0.2906)],
+)
+def test_funding_payment_sign_changes_net_pnl(funding_paid, expected_net_pnl):
+    costs = estimate_paper_costs(
+        size=0.4,
+        entry_price=100,
+        exit_price=99,
+        margin=8,
+        leverage=5,
+        fee_rate=0.001,
+        slippage_bps=5,
+        funding_paid=funding_paid,
+    )
+
+    assert costs["net_pnl"] == pytest.approx(expected_net_pnl)
+
+
+def test_closed_losing_trade_with_unknown_funding_applies_known_loss_and_blocks_entries(tmp_path):
+    database = tmp_path / "provisional-loss.db"
+    history = TradeHistory(database)
+    risk = RiskManager(CONFIG, database)
+    broker = PaperBroker(database)
+    runtime = RuntimeState(database)
+    broker.open_short("BTC/USDT:USDT", 100.0, 8.0, 5, 5.0)
+    monitor = PaperPositionMonitor(
+        CONFIG,
+        FakeExchange([99.0, 99.7, 100.2], funding_amount=None),
+        broker,
+        history,
+        risk,
+        runtime,
+        sleep=lambda _seconds: None,
+    )
+
+    assert not monitor.monitor_once()
+    assert monitor.monitor_once()
+    trade = history.recent()[0]
+    known_pnl = (
+        trade["gross_pnl"]
+        - trade["estimated_entry_fee"]
+        - trade["estimated_exit_fee"]
+        - trade["estimated_slippage"]
+    )
+
+    assert trade["net_pnl"] is None
+    assert trade["known_trading_pnl"] == pytest.approx(known_pnl)
+    assert known_pnl < 0
+    assert trade["funding_adjustment"] is None
+    assert trade["accounting_status"] == "PROVISIONAL_FUNDING_UNKNOWN"
+    assert risk.active_capital == pytest.approx(8.0 + known_pnl)
+    assert risk.saved_profits == 0
+    assert risk.consecutive_losses == 1
+    allowed, reason = risk.can_enter()
+    assert not allowed
+    assert "provisional P&L" in reason
+
+
+def test_closed_winning_trade_with_unknown_funding_is_not_allocated_or_loss_reset(tmp_path):
+    database = tmp_path / "provisional-win.db"
+    history = TradeHistory(database)
+    risk = RiskManager({**CONFIG, "daily_loss_limit_pct": 100}, database)
+    risk.record_closed_trade(-0.2)
+    broker = PaperBroker(database)
+    runtime = RuntimeState(database)
+    broker.open_short("BTC/USDT:USDT", 100.0, 8.0, 5, 5.0)
+    monitor = PaperPositionMonitor(
+        CONFIG,
+        FakeExchange([95.0, 95.58, 95.58], funding_amount=None),
+        broker,
+        history,
+        risk,
+        runtime,
+        sleep=lambda _seconds: None,
+    )
+
+    assert not monitor.monitor_once()
+    assert monitor.monitor_once()
+    trade = history.recent()[0]
+
+    assert trade["net_pnl"] is None
+    assert trade["known_trading_pnl"] > 0
+    assert risk.active_capital == pytest.approx(7.8)
+    assert risk.saved_profits == 0
+    assert risk.consecutive_losses == 1
+    assert not risk.can_enter()[0]
+
+
+def test_provisional_accounting_survives_restart_without_duplicate_debit(tmp_path):
+    database = tmp_path / "provisional-restart.db"
+    history = TradeHistory(database)
+    risk = RiskManager(CONFIG, database)
+    history_rowid = history.record(
+        "BTC/USDT:USDT",
+        None,
+        100,
+        101,
+        gross_pnl=-0.4,
+        estimated_entry_fee=0.02,
+        estimated_exit_fee=0.02,
+        estimated_slippage=0.01,
+        known_trading_pnl=-0.45,
+        funding_adjustment=None,
+        funding_status="UNAVAILABLE",
+        accounting_status="PROVISIONAL_FUNDING_UNKNOWN",
+        closed_at="2026-12-30T12:00:00+00:00",
+    )
+    risk.record_provisional_closed_trade(
+        -0.45,
+        event_id="unresolved-trade",
+        history_rowid=history_rowid,
+        closed_at="2026-12-30T12:00:00+00:00",
+    )
+    balance_after_first_apply = risk.active_capital
+    risk.connection.close()
+
+    restored = RiskManager(CONFIG, database)
+
+    assert restored.active_capital == pytest.approx(balance_after_first_apply)
+    assert restored.consecutive_losses == 1
+    assert restored.status()["unresolved_accounting_trades"] == 1
+    assert not restored.can_enter()[0]
 
 
 def test_price_disconnect_preserves_active_position_and_does_not_record_fill(tmp_path):

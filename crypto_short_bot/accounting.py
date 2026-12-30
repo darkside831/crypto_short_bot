@@ -55,6 +55,7 @@ def reconcile_paper_account(
             "estimated_slippage", "estimated_funding", "estimated_expenses",
             "expense_source", "funding_source", "funding_status",
             "funding_settlement_count", "funding_missing_settlement_count",
+            "known_trading_pnl", "funding_adjustment", "accounting_status",
         )
         selected = [
             f'"{field}"' if field in trade_columns else f'NULL AS "{field}"'
@@ -111,6 +112,9 @@ def reconcile_paper_account(
     estimated_exit_fees = 0.0
     estimated_slippage = 0.0
     estimated_funding = 0.0
+    provisional_known_trading_pnl = 0.0
+    provisional_losses_applied = 0.0
+    provisional_trade_count = 0
     fee_known_count = 0
     slippage_known_count = 0
     funding_known_count = 0
@@ -135,6 +139,8 @@ def reconcile_paper_account(
         funding = _number(row, "estimated_funding")
         expenses = _number(row, "estimated_expenses")
         funding_status = row["funding_status"]
+        known_trading_pnl = _number(row, "known_trading_pnl")
+        funding_adjustment = _number(row, "funding_adjustment")
         funding_settlement_count = _number(row, "funding_settlement_count")
         funding_missing_count = _number(row, "funding_missing_settlement_count")
         rowid = int(row["accounting_rowid"])
@@ -169,6 +175,17 @@ def reconcile_paper_account(
             funding_known_count += 1
         if expenses is not None:
             expense_complete_count += 1
+        if net is None:
+            provisional_trade_count += 1
+            if known_trading_pnl is None and all(
+                value is not None for value in (gross, entry_fee, exit_fee, slippage)
+            ):
+                known_trading_pnl = gross - entry_fee - exit_fee - slippage
+            if known_trading_pnl is not None:
+                provisional_known_trading_pnl += known_trading_pnl
+                if known_trading_pnl < 0:
+                    provisional_losses_applied += known_trading_pnl
+                    active = max(0.0, active + known_trading_pnl)
         if (
             net is not None
             and gross is not None
@@ -208,6 +225,14 @@ def reconcile_paper_account(
                 "estimated_funding_paid_positive_received_negative": funding,
                 "estimated_total_expenses": expenses,
                 "recorded_net_realized_pnl": net,
+                "known_trading_pnl_before_funding": known_trading_pnl,
+                "funding_adjustment_paid_positive_received_negative": (
+                    funding_adjustment
+                ),
+                "accounting_status": (
+                    row["accounting_status"]
+                    or ("FINAL_NET" if net is not None else "PROVISIONAL")
+                ),
                 "funding_status": funding_status,
                 "funding_settlement_count": (
                     int(funding_settlement_count)
@@ -366,6 +391,16 @@ def reconcile_paper_account(
             "estimated_expenses_unknown_trade_count": len(trades) - expense_complete_count,
             "actual_exchange_reported_costs_available": False,
             "net_realized_pnl_recorded": total_net,
+            "final_net_pnl_trade_count": sum(
+                item["recorded_net_realized_pnl"] is not None
+                for item in per_trade
+            ),
+            "provisional_accounting_trade_count": provisional_trade_count,
+            "provisional_known_trading_pnl_total": provisional_known_trading_pnl,
+            "provisional_losses_applied_to_active_capital": (
+                provisional_losses_applied
+            ),
+            "final_net_pnl_complete": provisional_trade_count == 0,
             "reinvested_profits_reconstructed": reinvested,
             "saved_profits_reconstructed": saved,
             "recorded_saved_profits": recorded_saved,

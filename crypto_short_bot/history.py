@@ -32,6 +32,9 @@ _TRADE_COLUMNS = {
     "funding_status": "TEXT",
     "funding_settlement_count": "INTEGER",
     "funding_missing_settlement_count": "INTEGER",
+    "known_trading_pnl": "REAL",
+    "funding_adjustment": "REAL",
+    "accounting_status": "TEXT",
 }
 
 
@@ -107,6 +110,9 @@ class TradeHistory:
         funding_status: str | None = None,
         funding_settlement_count: int | None = None,
         funding_missing_settlement_count: int | None = None,
+        known_trading_pnl: float | None = None,
+        funding_adjustment: float | None = None,
+        accounting_status: str | None = None,
     ) -> int:
         trade_id = trade_id or str(uuid.uuid4())
         signals_json = (
@@ -148,6 +154,9 @@ class TradeHistory:
             funding_status,
             funding_settlement_count,
             funding_missing_settlement_count,
+            known_trading_pnl,
+            funding_adjustment,
+            accounting_status,
         )
         with self.connection:
             self.connection.execute(
@@ -159,9 +168,10 @@ class TradeHistory:
                 "estimated_entry_fee, estimated_exit_fee, estimated_slippage, "
                 "estimated_funding, estimated_expenses, gross_roi_pct, net_roi_pct, "
                 "expense_source, funding_source, funding_status, "
-                "funding_settlement_count, funding_missing_settlement_count) "
+                "funding_settlement_count, funding_missing_settlement_count, "
+                "known_trading_pnl, funding_adjustment, accounting_status) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ",
+                "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ",
                 values,
             )
             row = self.connection.execute(
@@ -182,7 +192,7 @@ class TradeHistory:
         rows = self.connection.execute(
             "SELECT net_pnl, gross_pnl, estimated_expenses, "
             "estimated_entry_fee, estimated_exit_fee, estimated_funding, "
-            "estimated_slippage FROM trades"
+            "estimated_slippage, accounting_status FROM trades"
         ).fetchall()
         known_pnl = [row[0] for row in rows if row[0] is not None]
         wins = sum(value > 0 for value in known_pnl)
@@ -238,6 +248,8 @@ class TradeHistory:
             "estimated_expenses": sum(float(row[2] or 0) for row in expense_rows),
             "expense_complete_trades": len(expense_rows),
             "expense_unknown_trades": total - len(expense_rows),
+            "unresolved_accounting_trades": sum(row[0] is None for row in rows),
+            "net_pnl_complete": all(row[0] is not None for row in rows),
         }
 
     def recent(self, limit: int = 100) -> list[dict]:
@@ -248,7 +260,8 @@ class TradeHistory:
             "max_adverse_excursion, gross_pnl, estimated_entry_fee, estimated_exit_fee, "
             "estimated_slippage, estimated_funding, estimated_expenses, gross_roi_pct, "
             "net_roi_pct, expense_source, funding_source, funding_status, "
-            "funding_settlement_count, funding_missing_settlement_count "
+            "funding_settlement_count, funding_missing_settlement_count, "
+            "known_trading_pnl, funding_adjustment, accounting_status "
             "FROM trades ORDER BY closed_at DESC, rowid DESC LIMIT ?",
             (max(1, int(limit)),),
         ).fetchall()
@@ -261,6 +274,7 @@ class TradeHistory:
             "estimated_funding", "estimated_expenses", "gross_roi_pct",
             "net_roi_pct", "expense_source", "funding_source", "funding_status",
             "funding_settlement_count", "funding_missing_settlement_count",
+            "known_trading_pnl", "funding_adjustment", "accounting_status",
         )
         result = []
         for row in rows:

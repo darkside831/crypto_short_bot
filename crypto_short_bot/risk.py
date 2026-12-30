@@ -68,8 +68,19 @@ class RiskManager:
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS risk_events "
             "(event_id TEXT PRIMARY KEY, history_rowid INTEGER UNIQUE, "
-            "closed_at TEXT NOT NULL, net_pnl REAL NOT NULL, capital_applied INTEGER NOT NULL)"
+            "closed_at TEXT NOT NULL, net_pnl REAL NOT NULL, capital_applied INTEGER NOT NULL, "
+            "provisional INTEGER NOT NULL DEFAULT 0)"
         )
+        risk_event_columns = {
+            row[1] for row in self.connection.execute(
+                "PRAGMA table_info(risk_events)"
+            ).fetchall()
+        }
+        if "provisional" not in risk_event_columns:
+            self.connection.execute(
+                "ALTER TABLE risk_events ADD COLUMN provisional "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
         self.connection.commit()
         self.emergency_stop = bool(config.get("emergency_stop", False))
         self.daily_realized_pnl = 0.0
@@ -85,7 +96,7 @@ class RiskManager:
             (name,),
         ).fetchone() is not None
 
-    def _read_history(self) -> list[tuple[int, str, float, str | None]]:
+    def _read_history(self) -> list[tuple[int, str, float, str | None, bool]]:
         if not self._table_exists("trades"):
             return []
         columns = {
@@ -95,15 +106,49 @@ class RiskManager:
         if not {"closed_at", "net_pnl"} <= columns:
             raise ValueError("trade history is missing required risk-recovery columns")
         trade_id = "trade_id" if "trade_id" in columns else "NULL"
+        gross = "gross_pnl" if "gross_pnl" in columns else "NULL"
+        entry_fee = (
+            "estimated_entry_fee" if "estimated_entry_fee" in columns else "NULL"
+        )
+        exit_fee = (
+            "estimated_exit_fee" if "estimated_exit_fee" in columns else "NULL"
+        )
+        slippage = (
+            "estimated_slippage" if "estimated_slippage" in columns else "NULL"
+        )
+        known_trading_pnl = (
+            "known_trading_pnl" if "known_trading_pnl" in columns else "NULL"
+        )
         rows = self.connection.execute(
-            f"SELECT rowid, closed_at, net_pnl, {trade_id} FROM trades ORDER BY rowid"
+            f"SELECT rowid, closed_at, net_pnl, {trade_id}, {known_trading_pnl}, "
+            f"{gross}, {entry_fee}, {exit_fee}, {slippage} "
+            "FROM trades ORDER BY rowid"
         ).fetchall()
         valid = []
-        for rowid, closed_at, net_pnl, identifier in rows:
-            if closed_at is None or net_pnl is None:
-                raise ValueError(f"trade history row {rowid} has no close time or P&L")
+        for rowid, closed_at, net_pnl, identifier, known, gross_value, entry_cost, exit_cost, slip in rows:
+            if closed_at is None:
+                raise ValueError(f"trade history row {rowid} has no close time")
             _parse_timestamp(str(closed_at))
-            valid.append((int(rowid), str(closed_at), float(net_pnl), identifier))
+            provisional = net_pnl is None
+            if provisional:
+                if known is None and all(
+                    value is not None
+                    for value in (gross_value, entry_cost, exit_cost, slip)
+                ):
+                    known = (
+                        float(gross_value) - float(entry_cost)
+                        - float(exit_cost) - float(slip)
+                    )
+                if known is None:
+                    raise ValueError(
+                        f"unresolved trade row {rowid} has no known trading P&L"
+                    )
+                risk_pnl = min(float(known), 0.0)
+            else:
+                risk_pnl = float(net_pnl)
+            valid.append(
+                (int(rowid), str(closed_at), risk_pnl, identifier, provisional)
+            )
         return valid
 
     def _write_risk_state_locked(
@@ -115,29 +160,34 @@ class RiskManager:
         risk_event_count: int | None = None,
     ) -> None:
         events = self.connection.execute(
-            "SELECT closed_at, net_pnl FROM risk_events ORDER BY rowid"
+            "SELECT closed_at, net_pnl, provisional FROM risk_events ORDER BY rowid"
         ).fetchall()
         event_count = (
             len(events) if risk_event_count is None else risk_event_count
         )
         parsed_events = sorted(
-            ((_parse_timestamp(row[0]), float(row[1])) for row in events),
+            (
+                (_parse_timestamp(row[0]), float(row[1]), bool(row[2]))
+                for row in events
+            ),
             key=lambda row: row[0],
         )
         now = _utc_now()
         daily_pnl = sum(
-            pnl for closed_at, pnl in parsed_events if closed_at.date() == now.date()
+            pnl
+            for closed_at, pnl, _provisional in parsed_events
+            if closed_at.date() == now.date()
         )
         losses = 0
         paused_until = None
         pause_seconds = int(self.config.get("losing_streak_pause_seconds", 1800))
-        for closed_at, pnl in parsed_events:
+        for closed_at, pnl, provisional in parsed_events:
             if pnl < 0:
                 losses += 1
                 if losses >= 3:
                     paused_until = closed_at + timedelta(seconds=pause_seconds)
                     losses = 0
-            else:
+            elif not provisional:
                 losses = 0
         pause_value = paused_until.isoformat() if paused_until else None
         self.connection.execute(
@@ -185,6 +235,33 @@ class RiskManager:
         self.connection.execute(
             "UPDATE capital_state SET active_capital=?, saved_profits=? WHERE id=1",
             (active, saved),
+        )
+
+    def _apply_provisional_pnl_to_capital_locked(self, known_trading_pnl: float) -> None:
+        if known_trading_pnl >= 0:
+            return
+        row = self.connection.execute(
+            "SELECT active_capital FROM capital_state WHERE id=1"
+        ).fetchone()
+        active = max(0.0, float(row[0]) + known_trading_pnl)
+        self.connection.execute(
+            "UPDATE capital_state SET active_capital=? WHERE id=1",
+            (active,),
+        )
+
+    def _unresolved_history_count(self) -> int:
+        if not self._table_exists("trades"):
+            return 0
+        columns = {
+            row[1]
+            for row in self.connection.execute("PRAGMA table_info(trades)")
+        }
+        if "net_pnl" not in columns:
+            return 0
+        return int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM trades WHERE net_pnl IS NULL"
+            ).fetchone()[0]
         )
 
     def _recover(self) -> None:
@@ -241,11 +318,14 @@ class RiskManager:
                     if row[1] is not None
                 }
                 max_rowid = last_processed
-                for rowid, closed_at, net_pnl, identifier in history:
+                for rowid, closed_at, risk_pnl, identifier, provisional in history:
                     max_rowid = max(max_rowid, rowid)
                     if rowid in event_rows:
                         continue
-                    if state and rowid > last_processed:
+                    if provisional:
+                        event_id = str(identifier) if identifier else f"history:{rowid}"
+                        applied = 0
+                    elif state and rowid > last_processed:
                         event_id = str(identifier) if identifier else f"history:{rowid}"
                         applied = 0
                     else:
@@ -253,16 +333,22 @@ class RiskManager:
                         applied = 1
                     self.connection.execute(
                         "INSERT OR IGNORE INTO risk_events "
-                        "(event_id, history_rowid, closed_at, net_pnl, capital_applied) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (event_id, rowid, closed_at, net_pnl, applied),
+                        "(event_id, history_rowid, closed_at, net_pnl, capital_applied, provisional) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (event_id, rowid, closed_at, risk_pnl, applied, int(provisional)),
                     )
 
                 unapplied = self.connection.execute(
-                    "SELECT event_id, net_pnl FROM risk_events WHERE capital_applied=0"
+                    "SELECT event_id, net_pnl, provisional "
+                    "FROM risk_events WHERE capital_applied=0"
                 ).fetchall()
-                for event_id, net_pnl in unapplied:
-                    self._apply_pnl_to_capital_locked(float(net_pnl))
+                for event_id, net_pnl, provisional in unapplied:
+                    if provisional:
+                        self._apply_provisional_pnl_to_capital_locked(
+                            float(net_pnl)
+                        )
+                    else:
+                        self._apply_pnl_to_capital_locked(float(net_pnl))
                     self.connection.execute(
                         "UPDATE risk_events SET capital_applied=1 WHERE event_id=?",
                         (event_id,),
@@ -361,6 +447,7 @@ class RiskManager:
             "recovery_error": self.recovery_error,
             "active_capital": self.active_capital,
             "saved_profits": self.saved_profits,
+            "unresolved_accounting_trades": self._unresolved_history_count(),
         }
 
     def can_enter(self) -> tuple[bool, str]:
@@ -368,6 +455,12 @@ class RiskManager:
         with self.lock:
             if not self.reconciled:
                 return False, "risk history reconciliation required"
+            unresolved = self._unresolved_history_count()
+            if unresolved:
+                return (
+                    False,
+                    f"{unresolved} closed trade(s) have provisional P&L; resolve funding before new entries",
+                )
             if self.emergency_stop:
                 return False, "emergency stop active"
             if (
@@ -438,4 +531,63 @@ class RiskManager:
                 self.connection.rollback()
                 self.reconciled = False
                 self.recovery_error = "failed to persist closed-trade risk state"
+                raise
+
+    def record_provisional_closed_trade(
+        self,
+        known_trading_pnl: float,
+        *,
+        event_id: str,
+        history_rowid: int,
+        closed_at: str | None = None,
+    ) -> None:
+        """Apply known losses only; provisional wins never increase capital or reset losses."""
+        closed_at = closed_at or _utc_now().isoformat()
+        _parse_timestamp(closed_at)
+        conservative_pnl = min(float(known_trading_pnl), 0.0)
+        with self.lock:
+            try:
+                self.connection.execute("BEGIN IMMEDIATE")
+                existing = self.connection.execute(
+                    "SELECT event_id FROM risk_events WHERE event_id=? "
+                    "OR history_rowid=? LIMIT 1",
+                    (event_id, history_rowid),
+                ).fetchone()
+                if not existing:
+                    self.connection.execute(
+                        "INSERT INTO risk_events "
+                        "(event_id, history_rowid, closed_at, net_pnl, "
+                        "capital_applied, provisional) VALUES (?, ?, ?, ?, 0, 1)",
+                        (
+                            event_id,
+                            int(history_rowid),
+                            closed_at,
+                            conservative_pnl,
+                        ),
+                    )
+                    self._apply_provisional_pnl_to_capital_locked(
+                        conservative_pnl
+                    )
+                    self.connection.execute(
+                        "UPDATE risk_events SET capital_applied=1 "
+                        "WHERE event_id=?",
+                        (event_id,),
+                    )
+                state = self.connection.execute(
+                    "SELECT last_processed_trade_rowid FROM risk_state WHERE id=1"
+                ).fetchone()
+                last_rowid = max(
+                    int(state[0]) if state else 0,
+                    int(history_rowid),
+                )
+                self._write_risk_state_locked(
+                    reconciled=self.reconciled,
+                    last_processed_trade_rowid=last_rowid,
+                )
+                self.connection.commit()
+                self._refresh_attributes()
+            except sqlite3.Error:
+                self.connection.rollback()
+                self.reconciled = False
+                self.recovery_error = "failed to persist provisional closed-trade risk state"
                 raise

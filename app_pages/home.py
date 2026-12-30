@@ -66,13 +66,25 @@ with st.container(horizontal=True):
     )
 
 with st.container(horizontal=True):
-    st.metric("Realized P&L", f"${stats['net_pnl']:.4f}", border=True)
+    pnl_label = (
+        "Realized P&L"
+        if stats["net_pnl_complete"]
+        else "Final net P&L (incomplete)"
+    )
+    st.metric(pnl_label, f"${stats['net_pnl']:.4f}", border=True)
     st.metric("Win rate", f"{stats['win_rate']:.1f}%", border=True)
     st.metric("Completed trades", stats["total_trades"], border=True)
     st.metric(
         "Active positions",
         1 if position else 0,
         border=True,
+    )
+
+if not stats["net_pnl_complete"]:
+    st.warning(
+        f"{stats['unresolved_accounting_trades']} closed trade(s) have "
+        "provisional P&L because funding is unresolved. The displayed total "
+        "includes only finalized net P&L."
     )
 
 st.markdown("**Engine controls**")

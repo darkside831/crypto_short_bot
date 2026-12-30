@@ -20,7 +20,6 @@ from .bearish_continuation import (
     btc_bearish_context,
     score_bearish_continuation,
 )
-from .trailing_stop import calculate_realized_net_pnl
 from .controlled_live_test import ControlledLiveTest
 from .strategy_forward import StrategyForwardPaper
 from .research_strategy_engine import ResearchStrategySuite
@@ -558,30 +557,48 @@ def run(
                                 prior_live_position["symbol"]
                             )
                             funding_known = cost_data.get("funding") is not None
+                            entry_price = float(prior_live_position["entry_price"])
+                            gross_pnl = (
+                                float(prior_live_position["margin"])
+                                * 5.0
+                                * ((entry_price - exit_price) / entry_price)
+                            )
+                            known_trading_pnl = gross_pnl - float(cost_data["fees"])
                             pnl = (
-                                calculate_realized_net_pnl(
-                                    margin=float(prior_live_position["margin"]),
-                                    entry_price=float(prior_live_position["entry_price"]),
-                                    exit_price=exit_price,
-                                    leverage=5.0,
-                                    entry_fee=0.0,
-                                    exit_fee=float(cost_data["fees"]),
-                                    funding_paid=float(cost_data["funding"]),
-                                )
+                                known_trading_pnl - float(cost_data["funding"])
                                 if funding_known
                                 else None
                             )
                             history_rowid = history.record(
                                 prior_live_position["symbol"],
                                 pnl,
-                                float(prior_live_position["entry_price"]),
+                                entry_price,
                                 exit_price,
                                 fees=float(cost_data["fees"]),
                                 funding=cost_data.get("funding"),
+                                gross_pnl=gross_pnl,
+                                estimated_funding=cost_data.get("funding"),
+                                known_trading_pnl=known_trading_pnl,
+                                funding_adjustment=cost_data.get("funding"),
+                                funding_status=cost_data.get(
+                                    "funding_status", "UNAVAILABLE"
+                                ),
+                                funding_source=cost_data.get("funding_source"),
+                                accounting_status=(
+                                    "FINAL_NET"
+                                    if pnl is not None
+                                    else "PROVISIONAL_FUNDING_UNKNOWN"
+                                ),
                             )
                             if pnl is not None:
                                 risk.record_closed_trade(
                                     pnl,
+                                    history_rowid=history_rowid,
+                                )
+                            else:
+                                risk.record_provisional_closed_trade(
+                                    known_trading_pnl,
+                                    event_id=f"history:{history_rowid}",
                                     history_rowid=history_rowid,
                                 )
                             if controlled_live_test and controlled is not None:

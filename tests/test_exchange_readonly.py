@@ -18,6 +18,23 @@ def test_funding_normalizer_empty_history_is_incomplete_not_zero():
     assert result["coverage"]["missing_count"] == 1
 
 
+def test_funding_normalizer_marks_interval_without_settlement_not_applicable():
+    from crypto_short_bot.exchange import normalize_funding_history
+
+    result = normalize_funding_history(
+        "BTC/USDT:USDT",
+        [],
+        1,
+        28_799_999,
+        interval_ms=28_800_000,
+    )
+
+    assert result["status"] == "NOT_APPLICABLE"
+    assert result["amount"] == 0.0
+    assert result["coverage"]["expected_timestamps_ms"] == []
+    assert result["coverage"]["missing_count"] == 0
+
+
 def test_funding_normalizer_deduplicates_records_and_reports_missing_interval():
     from crypto_short_bot.exchange import normalize_funding_history
 

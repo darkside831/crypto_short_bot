@@ -179,16 +179,11 @@ class PaperPositionMonitor:
         exit_fee = exit_notional * fee_rate
         costs["entry_fee"] = entry_fee
         costs["exit_fee"] = exit_fee
+        costs["known_trading_pnl"] = (
+            costs["gross_pnl"] - entry_fee - exit_fee - costs["slippage"]
+        )
         costs["net_pnl"] = (
-            costs["gross_pnl"]
-            - entry_fee
-            - exit_fee
-            - costs["slippage"]
-            - (
-                float(funding["amount"])
-                if funding.get("amount") is not None
-                else 0.0
-            )
+            costs["known_trading_pnl"] - float(funding["amount"])
             if funding.get("amount") is not None
             else None
         )
@@ -258,10 +253,24 @@ class PaperPositionMonitor:
                 funding_missing_settlement_count=(
                     funding.get("coverage", {}).get("missing_count")
                 ),
+                known_trading_pnl=costs["known_trading_pnl"],
+                funding_adjustment=funding.get("amount"),
+                accounting_status=(
+                    "FINAL_NET"
+                    if costs["net_pnl"] is not None
+                    else "PROVISIONAL_FUNDING_UNKNOWN"
+                ),
             )
             if costs["net_pnl"] is not None:
                 self.risk.record_closed_trade(
                     costs["net_pnl"],
+                    event_id=trade_id,
+                    history_rowid=history_rowid,
+                    closed_at=closed_at,
+                )
+            else:
+                self.risk.record_provisional_closed_trade(
+                    costs["known_trading_pnl"],
                     event_id=trade_id,
                     history_rowid=history_rowid,
                     closed_at=closed_at,

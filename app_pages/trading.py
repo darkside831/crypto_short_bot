@@ -5,6 +5,7 @@ import streamlit as st
 
 from app_support import BROKER, CONFIG, HISTORY, RISK
 from crypto_short_bot.accounting import reconcile_paper_account
+from crypto_short_bot.funding_status import funding_status_display
 
 
 positions_tab, accounting_tab = st.tabs(
@@ -58,7 +59,12 @@ with positions_tab:
             {
                 "Closed at": item["closed_at"],
                 "Symbol": item["symbol"],
-                "Net P&L": round(float(item["net_pnl"]), 6),
+                "Net P&L": (
+                    round(float(item["net_pnl"]), 6)
+                    if item["net_pnl"] is not None
+                    else "Provisional"
+                ),
+                "Known P&L before funding": item["known_trading_pnl"],
                 "Entry": item["entry"],
                 "Exit": item["exit"],
                 "Entry score": item["entry_score"],
@@ -67,6 +73,9 @@ with positions_tab:
                 "Gross P&L": item["gross_pnl"],
                 "Estimated expenses": item["estimated_expenses"],
                 "Funding status": item["funding_status"] or "UNAVAILABLE",
+                "Accounting status": item["accounting_status"] or (
+                    "FINAL_NET" if item["net_pnl"] is not None else "PROVISIONAL"
+                ),
                 "Missing funding settlements": (
                     item["funding_missing_settlement_count"]
                     if item["funding_missing_settlement_count"] is not None
@@ -155,7 +164,7 @@ with accounting_tab:
     st.markdown("**Realized trading results and costs**")
     cols = st.columns(4)
     cols[0].metric(
-        "Net realized P&L",
+        "Final net realized P&L",
         f"${summary['net_realized_pnl_recorded']:+.6f}",
     )
     cols[1].metric(
@@ -167,6 +176,19 @@ with accounting_tab:
         f"${summary['estimated_entry_fees'] + summary['estimated_exit_fees']:.6f}",
     )
     cols[3].metric("Estimated slippage", f"${summary['estimated_slippage']:.6f}")
+    if summary["provisional_accounting_trade_count"]:
+        st.warning(
+            f"{summary['provisional_accounting_trade_count']} trade(s) have "
+            "provisional P&L. Known losses are reserved against active capital; "
+            "provisional wins are not allocated until funding is resolved."
+        )
+        st.metric(
+            "Known provisional P&L before funding",
+            f"${summary['provisional_known_trading_pnl_total']:+.6f}",
+            help="This is price P&L less known fees and slippage, not final net P&L.",
+        )
+    elif not summary["final_net_pnl_complete"]:
+        st.warning("Final net P&L is incomplete; funding adjustments are unresolved.")
     cols = st.columns(4)
     funding = summary["estimated_funding_paid_positive_received_negative"]
     cols[0].metric(
@@ -174,20 +196,13 @@ with accounting_tab:
         f"${funding:+.6f}",
         help="Positive means paid; negative means received.",
     )
-    funding_statuses = set(
+    funding_statuses = [
         str(status)
         for status in summary["funding_status_by_trade"].values()
         if status
-    )
-    if funding_statuses and all(
-        status.startswith("VERIFIED") or status.startswith("ESTIMATED_CONFIRMED")
-        for status in funding_statuses
-    ):
-        st.success("GREEN: FUNDING VERIFIED OR CONFIRMED")
-    elif any("INCOMPLETE" in status or "UNAVAILABLE" in status for status in funding_statuses):
-        st.error("RED: FUNDING UNAVAILABLE OR INCOMPLETE")
-    else:
-        st.warning("YELLOW: FUNDING ESTIMATED")
+    ]
+    funding_level, funding_message = funding_status_display(funding_statuses)
+    getattr(st, funding_level)(funding_message)
     cols[1].metric(
         "Reinvested profits",
         f"${summary['reinvested_profits_reconstructed']:.6f}",
