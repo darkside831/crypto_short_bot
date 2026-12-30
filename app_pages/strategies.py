@@ -1,15 +1,18 @@
 import streamlit as st
 from datetime import datetime, timezone
 
-from app_support import CONFIG
+from app_support import BROKER, CONFIG, RISK, RUNTIME
 from crypto_short_bot.history import TradeHistory
+from crypto_short_bot.engine_process import engine_pid
 from crypto_short_bot.strategy_comparison import (
     BingXHistoryStore,
     VARIANTS,
 )
 from crypto_short_bot.strategy_forward import (
+    HIGH_FREQUENCY_STRATEGY,
     STRATEGIES,
     STRATEGY_DATABASES,
+    read_high_frequency_status,
     read_forward_status,
 )
 from crypto_short_bot.research_portfolio import read_research_status
@@ -143,6 +146,249 @@ st.dataframe(
     hide_index=True,
     alt="Four existing and three independent research paper portfolios",
 )
+
+st.subheader(HIGH_FREQUENCY_STRATEGY)
+st.caption(
+    "Isolated $8 paper account; existing TOP LOSERS trailing logic and risk "
+    "parameters; up to three positions; live trading is disabled."
+)
+experiment = read_high_frequency_status(
+    CONFIG,
+    original_risk=RISK,
+    original_broker=BROKER,
+)
+if not experiment or not experiment.get("initialized"):
+    st.info(
+        "The experiment has not started yet. Its separate account initializes "
+        "when the paper engine starts."
+    )
+else:
+    if engine_pid() and RUNTIME.get_mode() == "paper":
+        experiment_status = (
+            "Paused"
+            if RUNTIME.get_status() == "paused"
+            else "Running (paper)"
+            if RUNTIME.get_status() == "running"
+            else "Protecting open paper positions"
+        )
+    else:
+        experiment_status = "Stopped (paper records preserved)"
+    st.caption(
+        f"Status: {experiment_status} · Started {experiment['experiment_started_at']} · "
+        f"Live orders: disabled"
+    )
+    with st.container(horizontal=True):
+        st.metric(
+            "Starting capital",
+            f"${experiment['starting_capital']:.2f}",
+            border=True,
+        )
+        st.metric(
+            "Current equity",
+            f"${experiment['current_equity']:.4f}",
+            border=True,
+        )
+        st.metric(
+            "Available margin",
+            f"${experiment['available_margin']:.4f}",
+            border=True,
+        )
+        st.metric(
+            "Open positions",
+            f"{experiment['position_count']} / {experiment['max_positions']}",
+            border=True,
+        )
+        st.metric(
+            "Completed trades",
+            str(experiment["completed_trades"]),
+            border=True,
+        )
+    with st.container(horizontal=True):
+        st.metric("Win rate", f"{experiment['win_rate_pct']:.1f}%", border=True)
+        st.metric(
+            "Net realized P&L",
+            f"${experiment['net_realized_pnl']:.4f}",
+            border=True,
+        )
+        st.metric(
+            "Unrealized P&L",
+            f"${experiment['unrealized_pnl']:.4f}",
+            border=True,
+        )
+        st.metric(
+            "Profit factor",
+            (
+                f"{experiment['profit_factor']:.3f}"
+                if experiment["profit_factor"] is not None
+                else "N/A"
+            ),
+            border=True,
+        )
+        st.metric(
+            "Maximum drawdown",
+            f"{experiment['maximum_drawdown_pct']:.2f}%",
+            border=True,
+        )
+    with st.container(horizontal=True):
+        st.metric(
+            "Average win",
+            (
+                f"${experiment['average_win']:.4f}"
+                if experiment["average_win"] is not None
+                else "N/A"
+            ),
+            border=True,
+        )
+        st.metric(
+            "Average loss",
+            (
+                f"${experiment['average_loss']:.4f}"
+                if experiment["average_loss"] is not None
+                else "N/A"
+            ),
+            border=True,
+        )
+        st.metric(
+            "Trades per day",
+            f"{experiment['trades_per_day']:.2f}",
+            border=True,
+        )
+        st.metric(
+            "Estimated expenses",
+            f"${experiment['estimated_expenses']:.4f}",
+            border=True,
+        )
+        st.metric(
+            "Known trading P&L (provisional)",
+            f"${experiment['provisional_known_trading_pnl']:.4f}",
+            border=True,
+        )
+        st.metric(
+            "Signals detected / accepted / rejected",
+            (
+                f"{experiment['signals_detected']} / "
+                f"{experiment['signals_accepted']} / "
+                f"{experiment['signals_rejected']}"
+            ),
+            border=True,
+        )
+    st.caption(
+        f"Duplicate same-candle signals suppressed: "
+        f"{experiment['duplicate_signals_suppressed']}; signals with uncertain "
+        f"restart recovery: {experiment['signals_unresolved_after_restart']}."
+    )
+    if experiment["expense_unknown_trades"] or experiment["accounting_provisional_trades"]:
+        st.warning(
+            f"Accounting is provisional for "
+            f"{experiment['accounting_provisional_trades']} trade(s); estimated "
+            f"expenses are unavailable for {experiment['expense_unknown_trades']} "
+            "trade(s). Reported P&L is not fully verified."
+        )
+
+    positions = [
+        {
+            "Symbol": item["symbol"],
+            "Entry": item["entry_price"],
+            "Current price": item["current_price"],
+            "Margin": item["margin"],
+            "Trailing active": "Yes" if item["trailing_active"] else "No",
+            "Trailing stop": item["trailing_stop_price"],
+            "Emergency stop": item["emergency_stop_price"],
+        }
+        for item in experiment["positions"]
+    ]
+    st.dataframe(
+        positions,
+        hide_index=True,
+        alt="High-frequency paper positions and their protective trailing and emergency stops",
+    )
+    recent_trades = [
+        {
+            "Closed": item["closed_at"],
+            "Symbol": item["symbol"],
+            "Entry": item["entry"],
+            "Exit": item["exit"],
+            "Net P&L": item["net_pnl"],
+            "Estimated expenses": item["estimated_expenses"],
+            "Funding status": item["funding_status"],
+            "Accounting status": item["accounting_status"],
+        }
+        for item in experiment["recent_trades"]
+    ]
+    st.dataframe(
+        recent_trades,
+        hide_index=True,
+        alt="Recent completed trades from the separate high-frequency paper account",
+    )
+
+    comparison = experiment.get("comparison")
+    if comparison:
+        def display_value(value, suffix=""):
+            return f"{value:.2f}{suffix}" if value is not None else "N/A"
+
+        comparison_rows = []
+        for name, metrics in (
+            ("Original paper portfolio", comparison["original"]),
+            ("High-frequency paper experiment", comparison["experiment"]),
+        ):
+            comparison_rows.append(
+                {
+                    "Portfolio": name,
+                    "Completed trades": metrics["completed_trades"],
+                    "Trades per day": display_value(metrics["trades_per_day"]),
+                    "Win rate": display_value(metrics["win_rate_pct"], "%"),
+                    "Average win": (
+                        f"${metrics['average_win']:.4f}"
+                        if metrics["average_win"] is not None
+                        else "N/A"
+                    ),
+                    "Average loss": (
+                        f"${metrics['average_loss']:.4f}"
+                        if metrics["average_loss"] is not None
+                        else "N/A"
+                    ),
+                    "Net return": display_value(metrics["return_pct"], "%"),
+                    "Known P&L with unknown funding": (
+                        f"${metrics['provisional_known_trading_pnl']:.4f}"
+                    ),
+                    "Profit factor": display_value(metrics["profit_factor"]),
+                    "Maximum drawdown": display_value(
+                        metrics["maximum_drawdown_pct"], "%"
+                    ),
+                    "Estimated expenses": f"${metrics['estimated_expenses']:.4f}",
+                    "P&L / average margin": display_value(
+                        metrics["exposure_adjusted_pnl_pct"], "%"
+                    ),
+                    "Cost status": (
+                        "Complete"
+                        if metrics["net_pnl_complete"]
+                        and not metrics["expense_unknown_trades"]
+                        else "Provisional / incomplete"
+                    ),
+                }
+            )
+        st.markdown("**Same forward period comparison**")
+        st.dataframe(
+            comparison_rows,
+            hide_index=True,
+            alt="Original and experimental paper portfolios compared over the same forward period",
+        )
+        st.caption(
+            f"Comparison starts {comparison['period_start']} UTC. "
+            "Exposure-adjusted P&L is net realized P&L divided by average deployed "
+            "margin; it is descriptive, not a risk-adjusted return. "
+            f"Overlapping trades: {comparison['overlap']['overlapping_trade_pairs']} "
+            f"pair(s), including "
+            f"{comparison['overlap']['same_symbol_overlapping_pairs']} same-symbol "
+            "pair(s). High-correlation open-position snapshots above the configured "
+            f"threshold: {comparison['overlap']['high_correlation_snapshot_pairs']}; "
+            f"unreadable correlation snapshots: "
+            f"{comparison['overlap']['unreadable_correlation_snapshots']}. "
+            "these correlated observations are not independent evidence. Overlap "
+            "uses closed trade intervals because the original paper account does not "
+            "retain a complete signal ledger. Known trading P&L with unresolved "
+            "funding is shown separately and is excluded from net P&L."
+        )
 
 st.caption(
     "E, F, and G use isolated paper capital. Historical test results are research "

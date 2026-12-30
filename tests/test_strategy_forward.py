@@ -6,13 +6,18 @@ import pytest
 
 from crypto_short_bot.models import Candidate
 from crypto_short_bot.strategy_forward import (
+    HIGH_FREQUENCY_STRATEGY,
     STRATEGY_A,
     STRATEGY_B,
     STRATEGY_C,
     STRATEGY_D,
     STRATEGIES,
+    HighFrequencyPaperExperiment,
     StrategyForwardPaper,
+    read_high_frequency_status,
 )
+from crypto_short_bot.paper_broker import PaperBroker
+from crypto_short_bot.risk import RiskManager
 
 
 CONFIG = {
@@ -75,6 +80,148 @@ def _paper(tmp_path, monkeypatch):
         paths,
     )
     return StrategyForwardPaper(CONFIG, FakeExchange())
+
+
+def _high_frequency_paper(tmp_path, monkeypatch):
+    original_path = tmp_path / "original.db"
+    experiment_path = tmp_path / "high_frequency.db"
+    monkeypatch.setattr(
+        "crypto_short_bot.strategy_forward.HIGH_FREQUENCY_DATABASE",
+        experiment_path,
+    )
+    monkeypatch.setattr(
+        "crypto_short_bot.strategy_forward.data_path",
+        lambda name: (
+            original_path if name == "crypto_short_bot.db" else tmp_path / name
+        ),
+    )
+    original_risk = RiskManager(CONFIG, original_path)
+    original_broker = PaperBroker(original_path)
+    experiment = HighFrequencyPaperExperiment(
+        {
+            **CONFIG,
+            "high_frequency_starting_capital": 8.0,
+            "high_frequency_max_positions": 3,
+        },
+        FakeExchange(),
+        original_risk=original_risk,
+        original_broker=original_broker,
+    )
+    return experiment, original_risk, original_broker, experiment_path
+
+
+def _close_high_frequency_paper(experiment, original_risk, original_broker):
+    for account in experiment.accounts.values():
+        account["book"].connection.close()
+        account["history"].connection.close()
+        account["risk"].connection.close()
+        account["runtime"].connection.close()
+    original_risk.connection.close()
+    original_broker.connection.close()
+
+
+def test_high_frequency_experiment_caps_positions_and_splits_virtual_capital(
+    tmp_path, monkeypatch
+):
+    experiment, original_risk, original_broker, _ = _high_frequency_paper(
+        tmp_path, monkeypatch
+    )
+    candidates = [
+        _candidate(index, ((1_700_000_000_000 + index, 0.01),))
+        for index in range(4)
+    ]
+
+    experiment.process_signals({"TOP LOSERS": candidates})
+
+    account = experiment.accounts[HIGH_FREQUENCY_STRATEGY]
+    positions = account["book"].positions()
+    assert len(positions) == 3
+    assert sum(position["margin"] for position in positions) <= 8.0 * 0.80
+    assert all(position["margin"] == pytest.approx(8.0 * 0.80 / 3) for position in positions)
+    assert len({position["symbol"] for position in positions}) == 3
+    assert account["risk"].active_capital == pytest.approx(8.0)
+    assert original_risk.active_capital == pytest.approx(8.0)
+    assert account["path"] != original_risk.path
+    assert experiment.status()[HIGH_FREQUENCY_STRATEGY]["position_count"] == 3
+    _close_high_frequency_paper(experiment, original_risk, original_broker)
+
+
+def test_high_frequency_experiment_persists_signal_dedup_and_restart_state(
+    tmp_path, monkeypatch
+):
+    experiment, original_risk, original_broker, _ = _high_frequency_paper(
+        tmp_path, monkeypatch
+    )
+    candidate = _candidate(1, ((1_700_000_000_000, 0.01),))
+    experiment.process_signals({"TOP LOSERS": [candidate]})
+    position_id = experiment.accounts[HIGH_FREQUENCY_STRATEGY]["book"].positions()[0][
+        "position_id"
+    ]
+    account = experiment.accounts[HIGH_FREQUENCY_STRATEGY]
+    account["book"].connection.execute(
+        "INSERT INTO high_frequency_signal_ledger "
+        "(symbol,source_candle_at,first_seen_at,score,status) "
+        "VALUES (?,?,?,?, 'PENDING')",
+        ("UNCERTAIN/USDT:USDT", 1_700_000_001_000, "2025-01-01T00:00:00+00:00", 80),
+    )
+    account["book"].connection.commit()
+    _close_high_frequency_paper(experiment, original_risk, original_broker)
+
+    restored, original_risk, original_broker, _ = _high_frequency_paper(
+        tmp_path, monkeypatch
+    )
+    restored_account = restored.accounts[HIGH_FREQUENCY_STRATEGY]
+    assert restored_account["book"].positions()[0]["position_id"] == position_id
+    restored.process_signals({"TOP LOSERS": [candidate]})
+    assert candidate.rejection_reasons == ()
+    status = read_high_frequency_status(
+        CONFIG,
+        original_risk=original_risk,
+        original_broker=original_broker,
+    )
+    assert status["position_count"] == 1
+    assert status["duplicate_signals_suppressed"] == 1
+    assert status["signals_unresolved_after_restart"] == 1
+    assert status["comparison"]["original"]["completed_trades"] == 0
+    assert status["comparison"]["experiment"]["completed_trades"] == 0
+    _close_high_frequency_paper(restored, original_risk, original_broker)
+
+
+def test_high_frequency_paper_position_uses_trailing_stop_to_exit(
+    tmp_path, monkeypatch
+):
+    experiment, original_risk, original_broker, _ = _high_frequency_paper(
+        tmp_path, monkeypatch
+    )
+    account = experiment.accounts[HIGH_FREQUENCY_STRATEGY]
+    candidate = _candidate(1)
+    position = account["book"].open_short(
+        candidate,
+        margin=0.5,
+        leverage=5,
+        fee_rate=0.001,
+        slippage_bps=5,
+        emergency_stop_roi_pct=5,
+        take_profit_roi_pct=10,
+        fixed_stop_roi_pct=5,
+    )
+
+    experiment._monitor_position(HIGH_FREQUENCY_STRATEGY, account, position, 99.0)
+    active = account["book"].positions()[0]
+    assert active["trailing_active"]
+    first_stop = active["trailing_stop_price"]
+    experiment._monitor_position(HIGH_FREQUENCY_STRATEGY, account, active, 98.5)
+    moved = account["book"].positions()[0]
+    assert moved["trailing_stop_price"] < first_stop
+    rebound = moved["trailing_stop_price"] + 0.01
+    experiment._monitor_position(HIGH_FREQUENCY_STRATEGY, account, moved, rebound)
+    pending = account["book"].positions()[0]
+    assert pending["pending_exit_reason"] == "trailing_stop"
+    experiment._monitor_position(HIGH_FREQUENCY_STRATEGY, account, pending, rebound)
+
+    assert account["book"].positions() == []
+    assert account["history"].recent()[0]["exit_reason"] == "trailing_stop"
+    _close_high_frequency_paper(experiment, original_risk, original_broker)
 
 
 def test_four_independent_accounts_open_up_to_ten_positions(tmp_path, monkeypatch):

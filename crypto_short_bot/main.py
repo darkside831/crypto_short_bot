@@ -21,7 +21,10 @@ from .bearish_continuation import (
     score_bearish_continuation,
 )
 from .controlled_live_test import ControlledLiveTest
-from .strategy_forward import StrategyForwardPaper
+from .strategy_forward import (
+    HighFrequencyPaperExperiment,
+    StrategyForwardPaper,
+)
 from .research_strategy_engine import ResearchStrategySuite
 from .strategy_comparison import BingXHistoryStore
 from .strategy_selection import selected_variant
@@ -66,6 +69,21 @@ def scan_strategies_once(
     exchange: ExchangeClient,
     should_abort: Callable[[], bool] | None = None,
 ) -> tuple[list, list]:
+    candidates, forward_candidates, _ = scan_strategies_and_experiment_once(
+        config,
+        exchange,
+        should_abort,
+    )
+    return candidates, forward_candidates
+
+
+def scan_strategies_and_experiment_once(
+    config: dict,
+    exchange: ExchangeClient,
+    should_abort: Callable[[], bool] | None = None,
+    *,
+    high_frequency_universe_size: int = 0,
+) -> tuple[list, list, list]:
     """Score both paper strategies from one completed-candle market snapshot."""
     markets = exchange.load_markets()
     tickers = exchange.fetch_tickers()
@@ -102,9 +120,18 @@ def scan_strategies_once(
     losers.sort(key=lambda item: item[1])
     liquid.sort(reverse=True)
     a_symbols = [symbol for symbol, _ in losers[:10]]
+    high_frequency_symbols = [
+        symbol
+        for symbol, _ in losers[:max(0, int(high_frequency_universe_size))]
+    ]
     b_symbols = [symbol for _, symbol, _ in liquid[:20]]
     spreads = {symbol: spread for _, symbol, spread in liquid[:20]}
-    requested = list(dict.fromkeys(a_symbols + b_symbols + ["BTC/USDT:USDT"]))
+    requested = list(dict.fromkeys(
+        a_symbols
+        + high_frequency_symbols
+        + b_symbols
+        + ["BTC/USDT:USDT"]
+    ))
     now_ms = int(time.time() * 1000)
     candles_by_symbol = {}
     for symbol in requested:
@@ -124,7 +151,12 @@ def scan_strategies_once(
                 flush=True,
             )
 
+    scored_candidates = {}
+
     def candidate_for(symbol: str, change: float, strategy_b: bool):
+        key = (symbol, strategy_b)
+        if key in scored_candidates:
+            return scored_candidates[key]
         candles = candles_by_symbol.get(symbol, [])
         stale_candle = bool(
             candles
@@ -165,6 +197,7 @@ def scan_strategies_once(
             (current[0], current[1] / previous[1] - 1.0)
             for previous, current in zip(closes, closes[1:])
         )
+        scored_candidates[key] = candidate
         return candidate
 
     candidates_a = [
@@ -175,7 +208,11 @@ def scan_strategies_once(
         candidate_for(symbol, float(tickers[symbol].get("percentage") or 0), True)
         for _, symbol, _ in liquid[:20]
     ]
-    return candidates_a, candidates_b
+    high_frequency_candidates = [
+        candidate_for(symbol, change, False)
+        for symbol, change in losers[:max(0, int(high_frequency_universe_size))]
+    ]
+    return candidates_a, candidates_b, high_frequency_candidates
 
 
 def wait_for_next_scan(runtime: RuntimeState, scan_started_clock: float, interval: int) -> None:
@@ -297,6 +334,7 @@ def run(
     monitor_thread = None
     paper_monitor = None
     forward_paper = None
+    high_frequency_paper = None
     research_suite = None
     if paper:
         monitor_exchange = exchange
@@ -322,6 +360,15 @@ def run(
                 operation_lock=operation_lock,
             )
             forward_paper.start()
+        if config.get("high_frequency_paper_enabled", True):
+            high_frequency_paper = HighFrequencyPaperExperiment(
+                config,
+                monitor_exchange,
+                original_risk=risk,
+                original_broker=broker,
+                operation_lock=operation_lock,
+            )
+            high_frequency_paper.start()
         if config.get("research_strategies_enabled", True):
             try:
                 research_suite = ResearchStrategySuite(
@@ -362,12 +409,19 @@ def run(
                 research_positions_active = bool(
                     research_suite and research_suite.has_open_positions()
                 )
+                high_frequency_positions_active = bool(
+                    high_frequency_paper
+                    and high_frequency_paper.has_open_positions()
+                )
                 if research_suite:
                     research_suite.request_shutdown_when_flat()
+                if high_frequency_paper:
+                    high_frequency_paper.request_shutdown_when_flat()
                 if paper and (
                     broker.get_position()
                     or forward_positions_active
                     or research_positions_active
+                    or high_frequency_positions_active
                 ):
                     runtime.update_status(
                         "running",
@@ -386,10 +440,18 @@ def run(
             scan_started = datetime.now().astimezone()
             scan_started_clock = time.monotonic()
             try:
-                candidates, forward_candidates = scan_strategies_once(
-                    config,
-                    exchange,
-                    should_abort=lambda: runtime.get_status() in {"paused", "stopped"},
+                candidates, forward_candidates, high_frequency_candidates = (
+                    scan_strategies_and_experiment_once(
+                        config,
+                        exchange,
+                        should_abort=lambda: runtime.get_status()
+                        in {"paused", "stopped"},
+                        high_frequency_universe_size=(
+                            int(config.get("high_frequency_universe_size", 30))
+                            if high_frequency_paper
+                            else 0
+                        ),
+                    )
                 )
             except Exception as exc:
                 next_scan = (
@@ -442,6 +504,21 @@ def run(
                     )
                     print(
                         "FORWARD RESEARCH RECORDING ERROR "
+                        f"{type(exc).__name__}: {safe_error}",
+                        flush=True,
+                    )
+            if high_frequency_paper is not None:
+                try:
+                    high_frequency_paper.process_signals(
+                        {"TOP LOSERS": high_frequency_candidates}
+                    )
+                except Exception as exc:
+                    safe_error = redact_sensitive_text(exc)
+                    runtime.log_execution_error(
+                        f"High-frequency paper signal processing failed: {safe_error}"
+                    )
+                    print(
+                        "HIGH-FREQUENCY PAPER PROCESSING ERROR "
                         f"{type(exc).__name__}: {safe_error}",
                         flush=True,
                     )
@@ -905,6 +982,9 @@ def run(
         if forward_paper is not None:
             forward_paper.request_shutdown_when_flat()
             forward_paper.join(timeout=5)
+        if high_frequency_paper is not None:
+            high_frequency_paper.request_shutdown_when_flat()
+            high_frequency_paper.join(timeout=5)
         if paper_monitor is not None:
             paper_monitor.request_shutdown_when_flat()
             if not broker.get_position():

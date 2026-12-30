@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,7 +22,9 @@ STRATEGY_A = "A: TOP LOSERS + TRAILING"
 STRATEGY_B = "B: TOP LOSERS + FIXED TP/SL"
 STRATEGY_C = "C: BEARISH CONTINUATION + TRAILING"
 STRATEGY_D = "D: BEARISH CONTINUATION + FIXED TP/SL"
+HIGH_FREQUENCY_STRATEGY = "HIGH-FREQUENCY PAPER EXPERIMENT"
 STRATEGIES = (STRATEGY_A, STRATEGY_B, STRATEGY_C, STRATEGY_D)
+HIGH_FREQUENCY_DATABASE = data_path("high_frequency_paper.db")
 STRATEGY_DATABASES = {
     STRATEGY_A: data_path("strategy_a_forward.db"),
     STRATEGY_B: data_path("strategy_b_fixed_forward.db"),
@@ -33,12 +36,14 @@ STRATEGY_FAMILY = {
     STRATEGY_B: "TOP LOSERS",
     STRATEGY_C: "BEARISH CONTINUATION",
     STRATEGY_D: "BEARISH CONTINUATION",
+    HIGH_FREQUENCY_STRATEGY: "TOP LOSERS",
 }
 EXIT_MODE = {
     STRATEGY_A: "trailing",
     STRATEGY_B: "fixed",
     STRATEGY_C: "trailing",
     STRATEGY_D: "fixed",
+    HIGH_FREQUENCY_STRATEGY: "trailing",
 }
 
 
@@ -951,19 +956,29 @@ class _PortfolioBook:
 
 
 class StrategyForwardPaper:
-    """Four isolated paper portfolios fed the same completed market snapshot."""
+    """Isolated paper portfolios fed the same completed market snapshot."""
 
-    def __init__(self, config: dict, exchange, operation_lock=None):
+    def __init__(
+        self,
+        config: dict,
+        exchange,
+        operation_lock=None,
+        *,
+        strategies: tuple[str, ...] = STRATEGIES,
+        database_paths: dict[str, Path] | None = None,
+    ):
         self.config = dict(config)
         self.exchange = exchange
         self.operation_lock = operation_lock or threading.RLock()
+        self.strategies = tuple(strategies)
+        paths = database_paths or STRATEGY_DATABASES
         self.accounts = {}
         self.started = False
         self.stop_event = threading.Event()
         self.shutdown_when_flat = threading.Event()
         self.monitor_thread = None
-        for strategy in STRATEGIES:
-            path = STRATEGY_DATABASES[strategy]
+        for strategy in self.strategies:
+            path = paths[strategy]
             path.parent.mkdir(parents=True, exist_ok=True)
             account_config = {
                 **self.config,
@@ -1051,22 +1066,23 @@ class StrategyForwardPaper:
             research_fee_rate = float(
                 self.config.get("paper_taker_fee_rate", 0.0005)
             )
-            for candidate in qualified:
-                try:
-                    market = self.exchange.exchange.market(candidate.symbol)
-                    market_fee = market.get("taker") if market else None
-                    if market_fee is not None and float(market_fee) >= 0:
-                        research_fee_rate = float(market_fee)
-                except Exception:
-                    pass
-                book.open_research_signal(
-                    candidate,
-                    fee_rate=research_fee_rate,
-                    leverage=float(self.config["leverage"]),
-                    slippage_bps=float(
-                        self.config.get("paper_slippage_bps", 5.0)
-                    ),
-                )
+            if self.config.get("forward_record_research_signals", True):
+                for candidate in qualified:
+                    try:
+                        market = self.exchange.exchange.market(candidate.symbol)
+                        market_fee = market.get("taker") if market else None
+                        if market_fee is not None and float(market_fee) >= 0:
+                            research_fee_rate = float(market_fee)
+                    except Exception:
+                        pass
+                    book.open_research_signal(
+                        candidate,
+                        fee_rate=research_fee_rate,
+                        leverage=float(self.config["leverage"]),
+                        slippage_bps=float(
+                            self.config.get("paper_slippage_bps", 5.0)
+                        ),
+                    )
 
             opened = 0
             blocked_reasons = []
@@ -1511,16 +1527,14 @@ class StrategyForwardPaper:
         exit_fee = float(position["size"]) * exit_price * fee_rate
         costs["entry_fee"] = entry_fee
         costs["exit_fee"] = exit_fee
-        costs["net_pnl"] = (
+        costs["known_trading_pnl"] = (
             costs["gross_pnl"]
             - entry_fee
             - exit_fee
             - costs["slippage"]
-            - (
-                float(funding["amount"])
-                if funding.get("amount") is not None
-                else 0.0
-            )
+        )
+        costs["net_pnl"] = (
+            costs["known_trading_pnl"] - float(funding["amount"])
             if funding.get("amount") is not None
             else None
         )
@@ -1562,6 +1576,13 @@ class StrategyForwardPaper:
             estimated_expenses=costs["estimated_expenses"],
             gross_roi_pct=costs["gross_roi_pct"],
             net_roi_pct=costs["net_roi_pct"],
+            known_trading_pnl=costs["known_trading_pnl"],
+            funding_adjustment=funding.get("amount"),
+            accounting_status=(
+                "FINAL_NET"
+                if costs["net_pnl"] is not None
+                else "PROVISIONAL_FUNDING_UNKNOWN"
+            ),
             expense_source=(
                 "BingX public taker metadata or configured fee estimate; "
                 f"configured slippage {position['entry_slippage_bps']:g} bps per side"
@@ -1578,6 +1599,13 @@ class StrategyForwardPaper:
         if costs["net_pnl"] is not None:
             risk.record_closed_trade(
                 costs["net_pnl"],
+                event_id=position_id,
+                history_rowid=rowid,
+                closed_at=closed_at,
+            )
+        else:
+            risk.record_provisional_closed_trade(
+                costs["known_trading_pnl"],
                 event_id=position_id,
                 history_rowid=rowid,
                 closed_at=closed_at,
@@ -1714,6 +1742,846 @@ class StrategyForwardPaper:
     def join(self, timeout: float = 5.0) -> None:
         if self.monitor_thread:
             self.monitor_thread.join(timeout=timeout)
+
+
+class HighFrequencyPaperExperiment(StrategyForwardPaper):
+    """Paper-only three-position experiment using the primary paper signals."""
+
+    def __init__(
+        self,
+        config: dict,
+        exchange,
+        *,
+        original_risk: RiskManager,
+        original_broker,
+        operation_lock=None,
+    ):
+        max_positions = int(config.get("high_frequency_max_positions", 3))
+        if not 1 <= max_positions <= 3:
+            raise ValueError("high-frequency experiment allows one to three positions")
+        portfolio_margin_pct = float(
+            config.get("forward_max_portfolio_margin_pct", 80.0)
+        )
+        if not 0 < portfolio_margin_pct <= 100:
+            raise ValueError("high-frequency portfolio margin cap must be in (0, 100]")
+        starting_capital = float(
+            config.get("high_frequency_starting_capital", 8.0)
+        )
+        if not math.isfinite(starting_capital) or starting_capital <= 0:
+            raise ValueError("high-frequency starting capital must be positive")
+        experiment_config = {
+            **config,
+            "paper_trading": True,
+            "live_trading_enabled": False,
+            "starting_active_capital": starting_capital,
+            "saved_profits": 0.0,
+            "forward_max_positions": max_positions,
+            "forward_max_position_margin_pct": portfolio_margin_pct / max_positions,
+            "forward_record_research_signals": False,
+        }
+        super().__init__(
+            experiment_config,
+            exchange,
+            operation_lock,
+            strategies=(HIGH_FREQUENCY_STRATEGY,),
+            database_paths={
+                HIGH_FREQUENCY_STRATEGY: HIGH_FREQUENCY_DATABASE,
+            },
+        )
+        self.original_risk = original_risk
+        self.original_broker = original_broker
+        self.max_positions = max_positions
+        self.account = self.accounts[HIGH_FREQUENCY_STRATEGY]
+        self.book: _PortfolioBook = self.account["book"]
+        self.connection = self.book.connection
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS high_frequency_metadata "
+            "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS high_frequency_signal_ledger "
+            "(symbol TEXT NOT NULL, source_candle_at INTEGER NOT NULL, "
+            "first_seen_at TEXT NOT NULL, score REAL NOT NULL, status TEXT NOT NULL, "
+            "reason TEXT NOT NULL DEFAULT '', position_id TEXT, "
+            "PRIMARY KEY(symbol, source_candle_at))"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS high_frequency_signal_events "
+            "(id INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, "
+            "symbol TEXT NOT NULL, source_candle_at INTEGER, score REAL NOT NULL, "
+            "signal_detected INTEGER NOT NULL, accepted INTEGER NOT NULL, "
+            "rejected INTEGER NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL)"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS high_frequency_comparison_snapshots "
+            "(id INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, "
+            "experiment_equity REAL NOT NULL, experiment_margin REAL NOT NULL, "
+            "original_equity REAL, original_margin REAL)"
+        )
+        self.connection.commit()
+        self._recover_pending_signals()
+        self._ensure_experiment_started()
+
+    def _original_exposure(self) -> dict:
+        with self.original_risk.lock:
+            capital = self.original_risk.connection.execute(
+                "SELECT active_capital,saved_profits FROM capital_state WHERE id=1"
+            ).fetchone()
+        active_capital = (
+            float(capital[0])
+            if capital
+            else float(self.original_risk.active_capital)
+        )
+        saved_profits = (
+            float(capital[1])
+            if capital
+            else float(self.original_risk.saved_profits)
+        )
+        position = self.original_broker.get_position()
+        margin = 0.0
+        notional = 0.0
+        unrealized = 0.0
+        if position:
+            entry = float(position["entry_price"])
+            current = float(position["current_price"])
+            size = float(position["size"])
+            margin = float(position["margin"])
+            notional = size * current
+            gross = size * (entry - current)
+            fee_rate = (
+                float(position["entry_fee_rate"])
+                if position.get("entry_fee_rate") is not None
+                else float(self.config.get("paper_taker_fee_rate", 0.0005))
+            )
+            slippage_bps = (
+                float(position["entry_slippage_bps"])
+                if position.get("entry_slippage_bps") is not None
+                else float(self.config.get("paper_slippage_bps", 5.0))
+            )
+            closing_costs = (
+                size * entry * fee_rate
+                + size * current * fee_rate
+                + (size * entry + size * current) * slippage_bps / 10_000.0
+            )
+            unrealized = gross - closing_costs
+        return {
+            "equity": max(
+                0.0,
+                active_capital + saved_profits + unrealized,
+            ),
+            "margin": margin,
+            "notional": notional,
+        }
+
+    def _recover_pending_signals(self) -> None:
+        pending = self.connection.execute(
+            "SELECT symbol,source_candle_at,first_seen_at FROM "
+            "high_frequency_signal_ledger WHERE status='PENDING'"
+        ).fetchall()
+        if not pending:
+            return
+        open_by_symbol = {
+            position["symbol"]: position for position in self.book.positions()
+        }
+        with self.book.lock, self.connection:
+            for symbol, source_candle, first_seen_at in pending:
+                position = open_by_symbol.get(symbol)
+                if position:
+                    disposition = "ACCEPTED"
+                    reason = "recovered open paper position after restart"
+                    position_id = position["position_id"]
+                else:
+                    closed = self.account["history"].connection.execute(
+                        "SELECT trade_id FROM trades WHERE symbol=? AND entry_at>=? "
+                        "ORDER BY rowid DESC LIMIT 1",
+                        (symbol, first_seen_at),
+                    ).fetchone()
+                    if closed:
+                        disposition = "ACCEPTED"
+                        reason = "recovered completed paper trade after restart"
+                        position_id = closed[0]
+                    else:
+                        disposition = "RECOVERY_UNCERTAIN"
+                        reason = (
+                            "processing was interrupted; signal was not replayed "
+                            "to prevent a duplicate entry"
+                        )
+                        position_id = None
+                self.connection.execute(
+                    "UPDATE high_frequency_signal_ledger SET status=?,reason=?,"
+                    "position_id=? WHERE symbol=? AND source_candle_at=?",
+                    (
+                        disposition,
+                        reason,
+                        position_id,
+                        symbol,
+                        source_candle,
+                    ),
+                )
+
+    def _ensure_experiment_started(self) -> None:
+        if self.connection.execute(
+            "SELECT 1 FROM high_frequency_metadata WHERE key='started_at'"
+        ).fetchone():
+            return
+        now = _utc_now()
+        original = self._original_exposure()
+        starting_equity = float(self.config["starting_active_capital"])
+        self.connection.executemany(
+            "INSERT OR IGNORE INTO high_frequency_metadata(key,value) VALUES (?,?)",
+            (
+                ("started_at", now),
+                ("starting_capital", str(starting_equity)),
+                ("comparison_starting_equity", str(original["equity"])),
+            ),
+        )
+        self.connection.execute(
+            "INSERT INTO high_frequency_comparison_snapshots "
+            "(observed_at,experiment_equity,experiment_margin,original_equity,"
+            "original_margin) VALUES (?,?,?,?,?)",
+            (
+                now,
+                starting_equity,
+                0.0,
+                original["equity"],
+                original["margin"],
+            ),
+        )
+        self.connection.commit()
+
+    def _save_comparison_snapshot(self) -> None:
+        original = self._original_exposure()
+        exposure = self.book.save_exposure_snapshot(self.account["risk"])
+        with self.book.lock, self.connection:
+            self.connection.execute(
+                "INSERT INTO high_frequency_comparison_snapshots "
+                "(observed_at,experiment_equity,experiment_margin,original_equity,"
+                "original_margin) VALUES (?,?,?,?,?)",
+                (
+                    _utc_now(),
+                    float(exposure["equity"]),
+                    float(exposure["margin_exposure"]),
+                    original["equity"],
+                    original["margin"],
+                ),
+            )
+
+    def process_signals(self, strategy_candidates: dict[str, list]) -> None:
+        candidates = [
+            replace(
+                item,
+                rejection_reasons=tuple(item.rejection_reasons),
+            )
+            for item in strategy_candidates.get("TOP LOSERS", [])
+        ]
+        threshold = float(self.config["minimum_entry_score"])
+        scan_at = _utc_now()
+        ledger_keys: dict[int, tuple[str, int] | None] = {}
+        duplicate_candidates: set[int] = set()
+        with self.book.lock:
+            for candidate in candidates:
+                candle_times = [
+                    int(timestamp)
+                    for timestamp, _ in candidate.market_returns
+                ]
+                source_candle = max(candle_times) if candle_times else None
+                key = (
+                    (candidate.symbol, source_candle)
+                    if source_candle is not None
+                    else None
+                )
+                ledger_keys[id(candidate)] = key
+                if candidate.score < threshold:
+                    continue
+                if key is None:
+                    candidate.rejection_reasons += (
+                        "completed-candle timestamp unavailable",
+                    )
+                    continue
+                cursor = self.connection.execute(
+                    "INSERT OR IGNORE INTO high_frequency_signal_ledger "
+                    "(symbol,source_candle_at,first_seen_at,score,status) "
+                    "VALUES (?,?,?,?, 'PENDING')",
+                    (key[0], key[1], scan_at, float(candidate.score)),
+                )
+                if cursor.rowcount == 0:
+                    duplicate_candidates.add(id(candidate))
+                    candidate.rejection_reasons += (
+                        "completed-candle signal already processed",
+                    )
+            self.connection.commit()
+
+        before_ids = {
+            position["position_id"]
+            for position in self.book.positions()
+        }
+        self._ensure_experiment_started()
+        self._save_comparison_snapshot()
+        super().process_signals({"TOP LOSERS": candidates})
+        after = self.book.positions()
+        opened_by_symbol = {
+            position["symbol"]: position
+            for position in after
+            if position["position_id"] not in before_ids
+        }
+        last_decision = self.connection.execute(
+            "SELECT blocked_reason FROM forward_scan_decisions "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        blocked_reason = str(last_decision[0] or "") if last_decision else ""
+        with self.book.lock, self.connection:
+            for candidate in candidates:
+                key = ledger_keys[id(candidate)]
+                detected = int(candidate.score >= threshold)
+                opened = (
+                    opened_by_symbol.get(candidate.symbol)
+                    if key is not None and id(candidate) not in duplicate_candidates
+                    else None
+                )
+                if opened:
+                    disposition = "ACCEPTED"
+                    reason = ""
+                elif id(candidate) in duplicate_candidates:
+                    disposition = "DUPLICATE_SUPPRESSED"
+                    reason = "completed-candle signal already processed"
+                elif detected:
+                    disposition = "REJECTED"
+                    reason = "; ".join(candidate.rejection_reasons) or blocked_reason
+                else:
+                    disposition = "BELOW_THRESHOLD"
+                    reason = "; ".join(candidate.rejection_reasons)
+
+                if (
+                    key is not None
+                    and detected
+                    and id(candidate) not in duplicate_candidates
+                ):
+                    self.connection.execute(
+                        "UPDATE high_frequency_signal_ledger SET status=?,reason=?,"
+                        "position_id=? WHERE symbol=? AND source_candle_at=?",
+                        (
+                            disposition,
+                            reason,
+                            opened["position_id"] if opened else None,
+                            key[0],
+                            key[1],
+                        ),
+                    )
+                self.connection.execute(
+                    "INSERT INTO high_frequency_signal_events "
+                    "(observed_at,symbol,source_candle_at,score,signal_detected,"
+                    "accepted,rejected,status,reason) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        scan_at,
+                        candidate.symbol,
+                        key[1] if key else None,
+                        float(candidate.score),
+                        detected,
+                        int(bool(opened)),
+                        int(bool(detected and not opened)),
+                        disposition,
+                        reason,
+                    ),
+                )
+        self._save_comparison_snapshot()
+
+    def status(self) -> dict:
+        result = super().status()[HIGH_FREQUENCY_STRATEGY]
+        meta = dict(
+            self.connection.execute(
+                "SELECT key,value FROM high_frequency_metadata"
+            ).fetchall()
+        )
+        counts = self.connection.execute(
+            "SELECT COUNT(*), "
+            "SUM(CASE WHEN status='ACCEPTED' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN status='REJECTED' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN status='RECOVERY_UNCERTAIN' THEN 1 ELSE 0 END) "
+            "FROM high_frequency_signal_ledger"
+        ).fetchone()
+        duplicate_count = self.connection.execute(
+            "SELECT COUNT(*) FROM high_frequency_signal_events "
+            "WHERE status='DUPLICATE_SUPPRESSED'"
+        ).fetchone()[0]
+        result.update(
+            {
+                "starting_capital": float(meta.get("starting_capital", 8.0)),
+                "experiment_started_at": meta.get("started_at"),
+                "signals_detected": int(counts[0] or 0),
+                "signals_accepted": int(counts[1] or 0),
+                "signals_rejected": int(counts[2] or 0),
+                "duplicate_signals_suppressed": int(duplicate_count or 0),
+                "signals_unresolved_after_restart": int(counts[3] or 0),
+                "available_margin": max(
+                    0.0,
+                    float(self.account["risk"].active_capital)
+                    - float(result["margin_exposure"]),
+                ),
+                "average_win": self._average_trade_pnl("net_pnl > 0"),
+                "average_loss": self._average_trade_pnl("net_pnl < 0"),
+                "trades_per_day": self._trades_per_day(meta.get("started_at")),
+            }
+        )
+        return {HIGH_FREQUENCY_STRATEGY: result}
+
+    def _average_trade_pnl(self, where: str) -> float | None:
+        row = self.connection.execute(
+            f"SELECT AVG(net_pnl) FROM trades WHERE net_pnl IS NOT NULL AND {where}"
+        ).fetchone()
+        return float(row[0]) if row and row[0] is not None else None
+
+    def _trades_per_day(self, started_at: str | None) -> float:
+        if not started_at:
+            return 0.0
+        elapsed_days = max(
+            (
+                datetime.now(timezone.utc)
+                - datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+            ).total_seconds() / 86_400.0,
+            1.0 / 86_400.0,
+        )
+        completed = int(
+            self.connection.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+        )
+        return completed / elapsed_days
+
+
+def _period_trade_metrics(path: Path, started_at: str) -> dict:
+    connection = sqlite3.connect(
+        f"{path.resolve().as_uri()}?mode=ro",
+        uri=True,
+        timeout=30,
+    )
+    try:
+        has_trades = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades'"
+        ).fetchone()
+        if not has_trades:
+            return {
+                "trades": [],
+                "completed_trades": 0,
+                "wins": 0,
+                "losses": 0,
+                "win_rate_pct": 0.0,
+                "net_pnl": 0.0,
+                "provisional_known_trading_pnl": 0.0,
+                "known_net_pnl_trades": 0,
+                "provisional_trades": 0,
+                "average_win": None,
+                "average_loss": None,
+                "profit_factor": None,
+                "estimated_expenses": 0.0,
+                "expense_complete_trades": 0,
+                "expense_unknown_trades": 0,
+                "net_pnl_complete": True,
+            }
+        rows = connection.execute(
+            "SELECT symbol,closed_at,entry_at,net_pnl,gross_pnl,estimated_expenses,"
+            "accounting_status,known_trading_pnl FROM trades WHERE closed_at >= ? "
+            "ORDER BY closed_at,rowid",
+            (started_at,),
+        ).fetchall()
+    finally:
+        connection.close()
+    known = [float(row[3]) for row in rows if row[3] is not None]
+    wins = [value for value in known if value > 0]
+    losses = [value for value in known if value < 0]
+    expenses = [float(row[5]) for row in rows if row[5] is not None]
+    provisional_rows = [
+        row
+        for row in rows
+        if str(row[6] or "").upper().startswith("PROVISIONAL")
+        or row[3] is None
+    ]
+    profit = sum(wins)
+    loss = abs(sum(losses))
+    return {
+        "trades": [
+            {
+                "symbol": str(row[0]),
+                "closed_at": str(row[1]),
+                "entry_at": str(row[2] or ""),
+            }
+            for row in rows
+        ],
+        "completed_trades": len(rows),
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate_pct": 100.0 * len(wins) / len(rows) if rows else 0.0,
+        "net_pnl": sum(known),
+        "provisional_known_trading_pnl": sum(
+            float(row[7])
+            for row in provisional_rows
+            if row[7] is not None
+        ),
+        "known_net_pnl_trades": len(known),
+        "provisional_trades": len(provisional_rows),
+        "average_win": sum(wins) / len(wins) if wins else None,
+        "average_loss": sum(losses) / len(losses) if losses else None,
+        "profit_factor": profit / loss if loss else None,
+        "estimated_expenses": sum(expenses),
+        "expense_complete_trades": len(expenses),
+        "expense_unknown_trades": len(rows) - len(expenses),
+        "net_pnl_complete": len(known) == len(rows) and not provisional_rows,
+    }
+
+
+def _drawdown_from_snapshots(values: list[float]) -> float:
+    peak = 0.0
+    maximum = 0.0
+    for value in values:
+        peak = max(peak, value)
+        if peak > 0:
+            maximum = max(maximum, (peak - value) / peak * 100.0)
+    return maximum
+
+
+def _overlap_metrics(original_trades: list[dict], experiment_trades: list[dict]) -> dict:
+    overlap_pairs = 0
+    same_symbol_pairs = 0
+    for original in original_trades:
+        original_start = original["entry_at"]
+        original_end = original["closed_at"]
+        if not original_start:
+            continue
+        for experiment in experiment_trades:
+            experiment_start = experiment["entry_at"]
+            experiment_end = experiment["closed_at"]
+            if not experiment_start or not experiment_end:
+                continue
+            if original_start <= experiment_end and experiment_start <= original_end:
+                overlap_pairs += 1
+                if original["symbol"] == experiment["symbol"]:
+                    same_symbol_pairs += 1
+    return {
+        "overlapping_trade_pairs": overlap_pairs,
+        "same_symbol_overlapping_pairs": same_symbol_pairs,
+    }
+
+
+def read_high_frequency_status(
+    config: dict,
+    *,
+    original_risk: RiskManager | None = None,
+    original_broker=None,
+) -> dict | None:
+    """Read the isolated experiment and same-period primary-paper comparison."""
+    path = HIGH_FREQUENCY_DATABASE
+    if not path.exists():
+        return None
+
+    account_config = {
+        **config,
+        "paper_trading": True,
+        "live_trading_enabled": False,
+        "starting_active_capital": float(
+            config.get("high_frequency_starting_capital", 8.0)
+        ),
+        "saved_profits": 0.0,
+    }
+    book = _PortfolioBook(path, HIGH_FREQUENCY_STRATEGY, account_config)
+    history = TradeHistory(path)
+    risk = RiskManager(account_config, path)
+    try:
+        book.connection.execute(
+            "CREATE TABLE IF NOT EXISTS high_frequency_metadata "
+            "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        book.connection.execute(
+            "CREATE TABLE IF NOT EXISTS high_frequency_signal_ledger "
+            "(symbol TEXT NOT NULL, source_candle_at INTEGER NOT NULL, "
+            "first_seen_at TEXT NOT NULL, score REAL NOT NULL, status TEXT NOT NULL, "
+            "reason TEXT NOT NULL DEFAULT '', position_id TEXT, "
+            "PRIMARY KEY(symbol, source_candle_at))"
+        )
+        book.connection.execute(
+            "CREATE TABLE IF NOT EXISTS high_frequency_signal_events "
+            "(id INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, "
+            "symbol TEXT NOT NULL, source_candle_at INTEGER, score REAL NOT NULL, "
+            "signal_detected INTEGER NOT NULL, accepted INTEGER NOT NULL, "
+            "rejected INTEGER NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL)"
+        )
+        book.connection.execute(
+            "CREATE TABLE IF NOT EXISTS high_frequency_comparison_snapshots "
+            "(id INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, "
+            "experiment_equity REAL NOT NULL, experiment_margin REAL NOT NULL, "
+            "original_equity REAL, original_margin REAL)"
+        )
+        book.connection.commit()
+        meta = dict(
+            book.connection.execute(
+                "SELECT key,value FROM high_frequency_metadata"
+            ).fetchall()
+        )
+        started_at = meta.get("started_at")
+        if not started_at:
+            return {
+                "exists": True,
+                "initialized": False,
+                "live_trading_enabled": False,
+            }
+
+        positions = book.positions()
+        stats = history.statistics()
+        exposure = book.save_exposure_snapshot(risk)
+        counts = book.connection.execute(
+            "SELECT COUNT(*),"
+            "SUM(CASE WHEN status='ACCEPTED' THEN 1 ELSE 0 END),"
+            "SUM(CASE WHEN status='REJECTED' THEN 1 ELSE 0 END),"
+            "SUM(CASE WHEN status='RECOVERY_UNCERTAIN' THEN 1 ELSE 0 END) "
+            "FROM high_frequency_signal_ledger"
+        ).fetchone()
+        duplicate_count = book.connection.execute(
+            "SELECT COUNT(*) FROM high_frequency_signal_events "
+            "WHERE status='DUPLICATE_SUPPRESSED'"
+        ).fetchone()[0]
+        ledger_counts = {
+            "signals_detected": int(counts[0] or 0),
+            "signals_accepted": int(counts[1] or 0),
+            "signals_rejected": int(counts[2] or 0),
+            "duplicate_signals_suppressed": int(duplicate_count or 0),
+            "signals_unresolved_after_restart": int(counts[3] or 0),
+        }
+        experiment_trades = _period_trade_metrics(path, started_at)
+        now = datetime.now(timezone.utc)
+        elapsed_days = max(
+            (now - datetime.fromisoformat(started_at.replace("Z", "+00:00")))
+            .total_seconds()
+            / 86_400.0,
+            1.0 / 86_400.0,
+        )
+
+        original_equity = None
+        original_margin = None
+        if original_risk is not None:
+            with original_risk.lock:
+                original_capital = original_risk.connection.execute(
+                    "SELECT active_capital,saved_profits FROM capital_state "
+                    "WHERE id=1"
+                ).fetchone()
+            active_capital = (
+                float(original_capital[0])
+                if original_capital
+                else float(original_risk.active_capital)
+            )
+            saved_profits = (
+                float(original_capital[1])
+                if original_capital
+                else float(original_risk.saved_profits)
+            )
+            original_position = (
+                original_broker.get_position() if original_broker is not None else None
+            )
+            unrealized = 0.0
+            if original_position:
+                entry = float(original_position["entry_price"])
+                current = float(original_position["current_price"])
+                size = float(original_position["size"])
+                fee_rate = (
+                    float(original_position["entry_fee_rate"])
+                    if original_position.get("entry_fee_rate") is not None
+                    else float(config.get("paper_taker_fee_rate", 0.0005))
+                )
+                slippage_bps = (
+                    float(original_position["entry_slippage_bps"])
+                    if original_position.get("entry_slippage_bps") is not None
+                    else float(config.get("paper_slippage_bps", 5.0))
+                )
+                gross = size * (entry - current)
+                closing_costs = (
+                    size * entry * fee_rate
+                    + size * current * fee_rate
+                    + (size * entry + size * current) * slippage_bps / 10_000.0
+                )
+                unrealized = gross - closing_costs
+                original_margin = float(original_position["margin"])
+            else:
+                original_margin = 0.0
+            original_equity = max(
+                0.0,
+                active_capital + saved_profits + unrealized,
+            )
+
+        comparison = None
+        if data_path("crypto_short_bot.db").exists():
+            original_metrics = _period_trade_metrics(
+                data_path("crypto_short_bot.db"),
+                started_at,
+            )
+            snapshots = book.connection.execute(
+                "SELECT experiment_equity,experiment_margin,original_equity,"
+                "original_margin FROM high_frequency_comparison_snapshots "
+                "ORDER BY id"
+            ).fetchall()
+            experiment_equities = [float(row[0]) for row in snapshots]
+            original_equities = [
+                float(row[2]) for row in snapshots if row[2] is not None
+            ]
+            average_experiment_margin = (
+                sum(float(row[1]) for row in snapshots) / len(snapshots)
+                if snapshots
+                else 0.0
+            )
+            original_margin_values = [
+                float(row[3]) for row in snapshots if row[3] is not None
+            ]
+            average_original_margin = (
+                sum(original_margin_values) / len(original_margin_values)
+                if original_margin_values
+                else 0.0
+            )
+            if original_equity is None and original_equities:
+                original_equity = original_equities[-1]
+            if original_margin is None and original_margin_values:
+                original_margin = original_margin_values[-1]
+            starting_original_equity = float(
+                meta.get(
+                    "comparison_starting_equity",
+                    original_equities[0] if original_equities else 0.0,
+                )
+            )
+            starting_experiment_equity = float(
+                meta.get("starting_capital", account_config["starting_active_capital"])
+            )
+            experiment_current_equity = float(exposure["equity"])
+            comparisons = _overlap_metrics(
+                original_metrics["trades"],
+                experiment_trades["trades"],
+            )
+            correlations = []
+            unreadable_correlation_snapshots = 0
+            if snapshots:
+                correlation_rows = book.connection.execute(
+                    "SELECT details_json FROM forward_exposure_snapshots"
+                ).fetchall()
+                for (raw_details,) in correlation_rows:
+                    try:
+                        correlations.extend(
+                            json.loads(raw_details).get("correlations", [])
+                        )
+                    except json.JSONDecodeError:
+                        unreadable_correlation_snapshots += 1
+            correlated_pairs = sum(
+                float(item.get("correlation", 0.0))
+                >= float(config.get("forward_correlation_threshold", 0.80))
+                for item in correlations
+            )
+
+            def return_pct(current: float | None, starting: float) -> float | None:
+                if current is None or starting <= 0:
+                    return None
+                return (current / starting - 1.0) * 100.0
+
+            comparison = {
+                "period_start": started_at,
+                "elapsed_days": elapsed_days,
+                "original": {
+                    **{
+                        key: value
+                        for key, value in original_metrics.items()
+                        if key != "trades"
+                    },
+                    "return_pct": return_pct(
+                        original_equity, starting_original_equity
+                    ),
+                    "maximum_drawdown_pct": _drawdown_from_snapshots(
+                        original_equities
+                    ),
+                    "average_margin": average_original_margin,
+                    "exposure_adjusted_pnl_pct": (
+                        original_metrics["net_pnl"] / average_original_margin * 100.0
+                        if average_original_margin > 0
+                        else None
+                    ),
+                    "trades_per_day": (
+                        original_metrics["completed_trades"] / elapsed_days
+                    ),
+                },
+                "experiment": {
+                    **{
+                        key: value
+                        for key, value in experiment_trades.items()
+                        if key != "trades"
+                    },
+                    "return_pct": return_pct(
+                        experiment_current_equity, starting_experiment_equity
+                    ),
+                    "maximum_drawdown_pct": _drawdown_from_snapshots(
+                        experiment_equities
+                    ),
+                    "average_margin": average_experiment_margin,
+                    "exposure_adjusted_pnl_pct": (
+                        experiment_trades["net_pnl"]
+                        / average_experiment_margin
+                        * 100.0
+                        if average_experiment_margin > 0
+                        else None
+                    ),
+                    "trades_per_day": (
+                        experiment_trades["completed_trades"] / elapsed_days
+                    ),
+                },
+                "overlap": {
+                    **comparisons,
+                    "high_correlation_snapshot_pairs": correlated_pairs,
+                    "unreadable_correlation_snapshots": (
+                        unreadable_correlation_snapshots
+                    ),
+                    "correlation_source": (
+                        "forward open-position snapshots; not independent trade evidence"
+                    ),
+                },
+            }
+        return {
+            "exists": True,
+            "initialized": True,
+            "live_trading_enabled": False,
+            "strategy": HIGH_FREQUENCY_STRATEGY,
+            "starting_capital": float(meta.get("starting_capital", 8.0)),
+            "experiment_started_at": started_at,
+            "positions": positions,
+            "position_count": len(positions),
+            "max_positions": int(config.get("high_frequency_max_positions", 3)),
+            "active_capital": risk.active_capital,
+            "saved_profits": risk.saved_profits,
+            "available_margin": max(
+                0.0, float(risk.active_capital) - float(exposure["margin_exposure"])
+            ),
+            "current_equity": float(exposure["equity"]),
+            "unrealized_pnl": float(exposure["unrealized_net_estimate"]),
+            "completed_trades": stats["total_trades"],
+            "win_rate_pct": stats["win_rate"],
+            "net_realized_pnl": stats["net_pnl"],
+            "profit_factor": stats["profit_factor"],
+            "maximum_drawdown_pct": exposure["maximum_drawdown_pct"],
+            "estimated_expenses": stats["estimated_expenses"],
+            "expense_complete_trades": stats["expense_complete_trades"],
+            "expense_unknown_trades": stats["expense_unknown_trades"],
+            "accounting_provisional_trades": experiment_trades[
+                "provisional_trades"
+            ],
+            "provisional_known_trading_pnl": experiment_trades[
+                "provisional_known_trading_pnl"
+            ],
+            "average_win": stats["average_net_profit"],
+            "average_loss": stats["average_net_loss"],
+            "trades_per_day": stats["total_trades"] / elapsed_days,
+            "signals_detected": ledger_counts["signals_detected"],
+            "signals_accepted": ledger_counts["signals_accepted"],
+            "signals_rejected": ledger_counts["signals_rejected"],
+            "duplicate_signals_suppressed": ledger_counts[
+                "duplicate_signals_suppressed"
+            ],
+            "signals_unresolved_after_restart": ledger_counts[
+                "signals_unresolved_after_restart"
+            ],
+            "recent_trades": history.recent(20),
+            "comparison": comparison,
+        }
+    finally:
+        book.connection.close()
+        history.connection.close()
+        risk.connection.close()
 
 
 def read_forward_status(config: dict) -> dict:

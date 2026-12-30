@@ -1,7 +1,11 @@
 import time
 
 from crypto_short_bot.scanner import score_candidate
-from crypto_short_bot.main import scan_once, scan_strategies_once
+from crypto_short_bot.main import (
+    scan_once,
+    scan_strategies_and_experiment_once,
+    scan_strategies_once,
+)
 
 
 def make_candles(start=100.0, count=100):
@@ -116,5 +120,43 @@ def test_both_strategies_share_one_completed_candle_scan():
     assert {candidate.symbol for candidate in candidates_b} == {
         "BTC/USDT:USDT",
         "TEST/USDT:USDT",
+    }
+    assert len(exchange.fetches) == len(set(exchange.fetches))
+
+
+def test_experiment_universe_expands_without_changing_primary_scanner():
+    class ExchangeStub:
+        def __init__(self):
+            self.markets = {
+                f"COIN{index}/USDT:USDT": {"swap": True, "active": True}
+                for index in range(35)
+            }
+            self.fetches = []
+
+        def load_markets(self):
+            return self.markets
+
+        def fetch_tickers(self):
+            return {
+                symbol: {"percentage": -float(index + 1)}
+                for index, symbol in enumerate(self.markets)
+            }
+
+        def fetch_ohlcv(self, symbol, timeframe, limit):
+            self.fetches.append(symbol)
+            return make_candles()
+
+    exchange = ExchangeStub()
+    primary, continuation, experiment = scan_strategies_and_experiment_once(
+        {"weights": weights},
+        exchange,
+        high_frequency_universe_size=30,
+    )
+
+    assert len(primary) == 10
+    assert len(continuation) == 0
+    assert len(experiment) == 30
+    assert {candidate.symbol for candidate in primary} <= {
+        candidate.symbol for candidate in experiment
     }
     assert len(exchange.fetches) == len(set(exchange.fetches))

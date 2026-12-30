@@ -130,6 +130,32 @@ all others. That designation does not change live parameters or authorize an
 order. A separate one-time authorization, account readiness, exchange-accepted
 protective stops, and explicit controlled-live launch are still required.
 
+### High-frequency paper experiment
+
+The paper engine also runs a separate **High-Frequency Paper Experiment** by
+default. It reuses the primary Top Losers entry filters and trailing/emergency
+exits, but evaluates up to the 30 largest 24-hour perpetual losers per scan
+instead of only the original top 10. Entry thresholds, leverage, fees, funding
+handling, slippage, and loss protections are not relaxed.
+
+The experiment starts with its own $8 virtual capital, allows at most three
+positions, limits aggregate margin to 80% of its active capital, and divides
+the per-position margin budget across those three slots. Its positions,
+risk state, and trades are stored separately in `high_frequency_paper.db`;
+existing account balances and histories are not copied or pooled. Optional
+local `config.json` settings are `high_frequency_paper_enabled`,
+`high_frequency_starting_capital`, `high_frequency_max_positions`, and
+`high_frequency_universe_size` (defaults: enabled, $8, 3, and 30).
+
+The Strategies page reports signals, positions, costs, and outcomes, then
+compares the original paper account and experiment only from the experiment's
+start time. It also reports overlapping trade intervals and observed
+high-correlation open-position snapshots; these are not independent evidence.
+Exposure-adjusted P&L is descriptive (net realized P&L divided by average
+deployed margin), not a standard risk-adjusted return. Unresolved funding and
+incomplete costs are labeled separately. The experiment is paper-only and
+never submits exchange orders; more trades do not imply better profitability.
+
 ### Independent paper research strategies E, F, and G
 
 The paper engine also runs three independent $8-starting-capital portfolios
