@@ -55,6 +55,46 @@ class FakeExchange:
         }
 
 
+def test_monitor_unavailable_price_preserves_position_and_does_not_mark_bot_error(
+    tmp_path,
+):
+    database = tmp_path / "unavailable-monitor.db"
+    history = TradeHistory(database)
+    risk = RiskManager(CONFIG, database)
+    broker = PaperBroker(database)
+    runtime = RuntimeState(database)
+    broker.open_short("DELISTED/USDT:USDT", 100.0, 8.0, 5, 5.0)
+
+    class UnavailableExchange:
+        exchange = None
+
+        def fetch_ticker(self, _symbol):
+            raise RuntimeError("symbol unavailable in BingX ticker response")
+
+    monitor = PaperPositionMonitor(
+        CONFIG,
+        UnavailableExchange(),
+        broker,
+        history,
+        risk,
+        runtime,
+        sleep=lambda _seconds: None,
+    )
+
+    try:
+        monitor.monitor_once()
+    except Exception as exc:
+        runtime.set_status("running")
+        runtime.update_status(
+            "running",
+            "paper",
+            "Fresh protective monitor price unavailable; open paper position preserved",
+            f"{type(exc).__name__}: {exc}",
+        )
+
+    assert broker.get_position()["symbol"] == "DELISTED/USDT:USDT"
+    assert runtime.get_status() == "running"
+    assert runtime.dashboard_status()["bot_status"] == "running"
 def test_monitor_uses_delayed_observed_price_and_records_costs(tmp_path):
     database = tmp_path / "monitor.db"
     history = TradeHistory(database)

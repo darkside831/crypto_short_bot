@@ -272,6 +272,15 @@ class ExchangeClient:
                 self._set_connectivity("CONNECTED")
                 return result
             except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}".lower()
+                symbol_lookup_error = (
+                    "badsymbol" in error_text
+                    or "does not have market symbol" in error_text
+                    or "market symbol" in error_text
+                    and "does not have" in error_text
+                )
+                if symbol_lookup_error:
+                    raise
                 if not self._is_retryable(exc) or attempt + 1 >= max_retries:
                     self._set_connectivity("OFFLINE", exc)
                     raise
@@ -387,7 +396,20 @@ class ExchangeClient:
                 raise
 
     def fetch_ticker(self, symbol: str) -> dict:
-        return self._request(self.exchange.fetch_ticker, symbol)
+        try:
+            return self._request(self.exchange.fetch_ticker, symbol)
+        except Exception as exc:
+            error_text = f"{type(exc).__name__}: {exc}".lower()
+            if "badsymbol" not in error_text and "symbol" not in error_text:
+                raise
+            try:
+                tickers = self.fetch_tickers()
+            except Exception:
+                raise exc
+            ticker = tickers.get(symbol)
+            if ticker is None:
+                raise RuntimeError(f"symbol unavailable in BingX ticker response: {symbol}") from exc
+            return ticker
 
     def authenticate(self) -> dict:
         if not self.exchange.apiKey or not self.exchange.secret:

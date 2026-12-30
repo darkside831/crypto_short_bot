@@ -349,10 +349,10 @@ class PaperPositionMonitor:
                         f"Paper position monitor: {type(exc).__name__}: {exc}"
                     )
                     self.runtime.update_status(
-                        "error",
+                        "running",
                         "paper",
-                        "Position monitoring failed; open paper position preserved",
-                        f"{type(exc).__name__}: {exc}",
+                        "Fresh protective monitor price unavailable; open paper position preserved",
+                        f"{type(exc).__name__}: {exc}; no new entries while price is unavailable",
                     )
             if (
                 self.shutdown_when_flat.is_set()

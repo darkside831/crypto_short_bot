@@ -243,6 +243,49 @@ def test_exchange_retries_transient_failures_with_bounded_jitter(
     ]
 
 
+def test_symbol_lookup_failure_falls_back_to_fresh_ticker_snapshot(
+    monkeypatch,
+    tmp_path,
+):
+    import crypto_short_bot.exchange as exchange_module
+
+    class BadSymbol(Exception):
+        pass
+
+    class ClientStub:
+        def __init__(self, _options):
+            self.markets = {}
+
+        def load_markets(self):
+            self.markets = {
+                "BTC/USDT:USDT": {"symbol": "BTC/USDT:USDT"},
+            }
+            return self.markets
+
+        def fetch_ticker(self, symbol):
+            raise BadSymbol(f"bingx does not have market symbol {symbol}")
+
+        def fetch_tickers(self):
+            return {"BTC/USDT:USDT": {"last": 48813.9}}
+
+    class CCXTStub:
+        bingx = ClientStub
+    CCXTStub.BadSymbol = BadSymbol
+
+    monkeypatch.setattr(exchange_module, "ccxt", CCXTStub)
+    states = []
+    client = ExchangeClient(
+        market_cache_path=tmp_path / "symbol-fallback.db",
+        max_retries=1,
+        on_connectivity=lambda state, error: states.append((state, error)),
+    )
+
+    ticker = client.fetch_ticker("BTC/USDT:USDT")
+
+    assert ticker["last"] == 48813.9
+    assert states[-1][0] == "CONNECTED"
+
+
 def test_market_metadata_cache_fallback_does_not_cache_prices(
     monkeypatch,
     tmp_path,
