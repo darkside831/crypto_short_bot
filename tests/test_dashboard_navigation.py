@@ -59,3 +59,11 @@ def test_market_research_requires_explicit_live_toggle():
     ).read_text(encoding="utf-8")
     assert 'value=False' in source
     assert 'Enable live market research' in source
+
+
+def test_strategies_page_imports_shadow_and_aggressive_portfolios():
+    source = (
+        PROJECT / "app_pages" / "strategies.py"
+    ).read_text(encoding="utf-8")
+    assert "SHADOW_DATABASES" in source
+    assert "AGGRESSIVE_PAPER_STRATEGY" in source

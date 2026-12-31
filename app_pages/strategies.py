@@ -14,6 +14,7 @@ from crypto_short_bot.strategy_forward import (
     HIGH_FREQUENCY_STRATEGY,
     STRATEGIES,
     STRATEGY_DATABASES,
+    SHADOW_DATABASES,
     SHADOW_STRATEGIES,
     read_shadow_status,
     AGGRESSIVE_PAPER_STRATEGY,
