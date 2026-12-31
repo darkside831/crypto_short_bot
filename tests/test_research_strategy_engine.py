@@ -148,6 +148,40 @@ def test_research_suite_opens_and_closes_paper_position_on_stop(
         assert market.order_submissions == 0
         for strategy in (STRATEGY_E, STRATEGY_F, STRATEGY_G):
             assert suite.portfolios[strategy].status()["signal_observations"] > 0
+            status = suite.portfolios[strategy].status()
+            assert status["signals_detected"] >= status["signals_qualified"]
+            assert status["signals_rejected"] >= 0
+    finally:
+        suite.close()
+
+
+def test_research_scan_does_not_write_primary_sqlite_database(tmp_path, monkeypatch):
+    database = tmp_path / "primary.db"
+    _historical_database(database)
+    paths = {
+        STRATEGY_E: tmp_path / "e.db",
+        STRATEGY_F: tmp_path / "f.db",
+        STRATEGY_G: tmp_path / "g.db",
+    }
+    monkeypatch.setattr(engine_module, "analyze_trend", _no_signal)
+    monkeypatch.setattr(engine_module, "analyze_pairs", _no_signal)
+    monkeypatch.setattr(engine_module, "analyze_mean_reversion", _no_signal)
+    suite = engine_module.ResearchStrategySuite(
+        {"starting_active_capital": 8.0},
+        FakeMarket(),
+        acquire_singleton=False,
+        data_path=database,
+        database_paths=paths,
+    )
+    try:
+        with sqlite3.connect(database, timeout=30) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            result = suite.scan_once()
+            connection.rollback()
+        assert "error" not in result
+        for strategy in (STRATEGY_E, STRATEGY_F, STRATEGY_G):
+            status = suite.portfolios[strategy].status()
+            assert status["signal_observations"] > 0
     finally:
         suite.close()
 

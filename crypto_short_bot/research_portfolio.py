@@ -814,6 +814,16 @@ class ResearchPortfolio:
                 "conditions": json.loads(latest_signal_row["conditions_json"]),
                 "config_sha256": latest_signal_row["config_sha256"],
             }
+        signal_counts = self.connection.execute(
+            "SELECT COUNT(*),"
+            "COALESCE(SUM(qualified),0),"
+            "SUM(CASE WHEN disposition='OPENED_PAPER' THEN 1 ELSE 0 END),"
+            "SUM(CASE WHEN disposition IN "
+            "('OBSERVATION_ONLY','RISK_OR_EXECUTION_BLOCKED','"
+            "BLOCKED_DATA_UNAVAILABLE','PAUSED_BY_PAPER_ENGINE') "
+            "THEN 1 ELSE 0 END) "
+            "FROM strategy_signals"
+        ).fetchone()
         return {
             "strategy": self.strategy,
             "status": state["state"],
@@ -846,6 +856,10 @@ class ResearchPortfolio:
                 else None
             ),
             "signal_observations": int(saved),
+            "signals_detected": int(signal_counts[0] or 0),
+            "signals_qualified": int(signal_counts[1] or 0),
+            "signals_accepted": int(signal_counts[2] or 0),
+            "signals_rejected": int(signal_counts[3] or 0),
             "stored_genuine_candles": candle_count,
             "historical_report": self.latest_historical_report(),
             "open_position": position,

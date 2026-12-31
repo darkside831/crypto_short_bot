@@ -47,6 +47,7 @@ class RuntimeState:
         path = path or data_path("crypto_short_bot.db")
         self.lock = threading.RLock()
         self.connection = sqlite3.connect(str(path), check_same_thread=False)
+        self.connection.execute("PRAGMA busy_timeout=30000")
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS runtime_control "
             "(id INTEGER PRIMARY KEY CHECK (id = 1), status TEXT NOT NULL)"

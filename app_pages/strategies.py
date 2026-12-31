@@ -81,6 +81,78 @@ research_labels = {
     STRATEGY_G: "G. Short-term mean reversion",
 }
 
+st.subheader("Seven-strategy activity monitor")
+activity_rows = []
+for strategy in STRATEGIES:
+    status = forward.get(strategy)
+    if not status:
+        activity_rows.append({
+            "Strategy": strategy,
+            "Status": "ERROR",
+            "Last successful scan": "No forward database",
+            "Signals detected": 0,
+            "Signals accepted": 0,
+            "Signals rejected": 0,
+            "Open positions": 0,
+            "Completed trades": 0,
+            "Exact inactivity reason": "Forward database not initialized",
+        })
+        continue
+    blocked_reason = (
+        status.get("entry_block_reason")
+        or status.get("latest_entry_rejection_reason")
+    )
+    if status["entry_block_reason"] or status["daily_loss_limit_reached"]:
+        activity_status = "BLOCKED BY RISK"
+    elif status["position_count"] > 0:
+        activity_status = "ACTIVE"
+    elif blocked_reason:
+        activity_status = "WAITING FOR SIGNAL"
+    else:
+        activity_status = "ACTIVE"
+    activity_rows.append({
+        "Strategy": strategy,
+        "Status": activity_status,
+        "Last successful scan": status.get("latest_signal", {}).get("observed_at")
+        if status.get("latest_signal") else "No signal scan recorded",
+        "Signals detected": status.get("market_observations", 0),
+        "Signals accepted": status.get("entries_approved", 0),
+        "Signals rejected": status.get("entries_rejected", 0),
+        "Open positions": status["position_count"],
+        "Completed trades": status["completed_trades"],
+        "Exact inactivity reason": blocked_reason or "Evaluating qualifying signals",
+    })
+
+for strategy, label in research_labels.items():
+    status = research_status[strategy]
+    if status.get("status") == "RUNNING":
+        activity_status = "ACTIVE" if status.get("open_position") else "WAITING FOR SIGNAL"
+    elif status.get("status") == "BLOCKED":
+        last_error = str(status.get("last_error") or "")
+        activity_status = "STALE DATA" if "locked" in last_error.lower() or "data" in last_error.lower() else "BLOCKED BY RISK"
+    elif status.get("status") == "PAUSED":
+        activity_status = "BLOCKED BY RISK"
+    else:
+        activity_status = "ERROR"
+    activity_rows.append({
+        "Strategy": label,
+        "Status": activity_status,
+        "Last successful scan": status.get("last_scan_at") or "No scan recorded",
+        "Signals detected": status.get("signals_detected", status.get("signal_observations", 0)),
+        "Signals accepted": status.get("signals_accepted", 0),
+        "Signals rejected": status.get("signals_rejected", 0),
+        "Open positions": 1 if status.get("open_position") else 0,
+        "Completed trades": status.get("completed_trades", 0),
+        "Exact inactivity reason": status.get("last_error")
+        or "Waiting for frozen strategy signal conditions",
+    })
+
+st.dataframe(
+    activity_rows,
+    hide_index=True,
+    alt="Independent activity and rejection state for strategies A through G",
+)
+
 
 def _historical_test(strategy: str, report: dict | None) -> dict | None:
     if not report:

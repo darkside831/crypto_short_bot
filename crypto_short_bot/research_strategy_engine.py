@@ -261,8 +261,8 @@ class ResearchStrategySuite:
 
         if not self.data_path.exists() or not candles:
             return
-        with sqlite3.connect(str(self.data_path), timeout=10) as connection:
-            connection.execute("PRAGMA busy_timeout=10000")
+        with sqlite3.connect(str(self.data_path), timeout=30) as connection:
+            connection.execute("PRAGMA busy_timeout=30000")
             connection.executemany(
                 "INSERT OR IGNORE INTO historical_ohlcv "
                 "(symbol,timeframe,timestamp,open,high,low,close,volume) "
@@ -288,7 +288,6 @@ class ResearchStrategySuite:
                     errors[symbol] = "no complete 15m candles available"
                     continue
                 prices15[symbol] = candles
-                self._save_main_15m(symbol, candles)
                 self.portfolios[STRATEGY_E].save_market_candles(
                     symbol, "15m", candles
                 )
