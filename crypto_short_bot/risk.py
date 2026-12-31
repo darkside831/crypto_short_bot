@@ -591,3 +591,75 @@ class RiskManager:
                 self.reconciled = False
                 self.recovery_error = "failed to persist provisional closed-trade risk state"
                 raise
+
+    def reconcile_provisional_trade(
+        self,
+        event_id: str,
+        history_rowid: int,
+        final_net_pnl: float,
+        *,
+        closed_at: str,
+    ) -> bool:
+        """Replace a provisional risk event with one final net-P&L event once."""
+        with self.lock:
+            try:
+                self.connection.execute("BEGIN IMMEDIATE")
+                event = self.connection.execute(
+                    "SELECT net_pnl,provisional FROM risk_events "
+                    "WHERE event_id=? OR history_rowid=? LIMIT 1",
+                    (event_id, history_rowid),
+                ).fetchone()
+                if not event:
+                    existing = False
+                    old_effect = 0.0
+                    old_provisional = True
+                else:
+                    existing = True
+                    old_effect = float(event[0])
+                    old_provisional = bool(event[1])
+                if existing and not old_provisional:
+                    self.connection.rollback()
+                    return False
+                final_net_pnl = float(final_net_pnl)
+                if existing:
+                    delta = final_net_pnl - old_effect
+                    if abs(delta) > 1e-12:
+                        self._apply_pnl_to_capital_locked(delta)
+                    self.connection.execute(
+                        "UPDATE risk_events SET net_pnl=?,closed_at=?,"
+                        "capital_applied=1,provisional=0 "
+                        "WHERE event_id=? OR history_rowid=?",
+                        (final_net_pnl, closed_at, event_id, history_rowid),
+                    )
+                else:
+                    self.connection.execute(
+                        "INSERT INTO risk_events "
+                        "(event_id,history_rowid,closed_at,net_pnl,"
+                        "capital_applied,provisional) VALUES (?,?,?,?,1,0)",
+                        (event_id, history_rowid, closed_at, final_net_pnl),
+                    )
+                    self._apply_pnl_to_capital_locked(final_net_pnl)
+                self._write_risk_state_locked(
+                    reconciled=True,
+                    last_processed_trade_rowid=max(
+                        int(history_rowid),
+                        int(
+                            self.connection.execute(
+                                "SELECT last_processed_trade_rowid "
+                                "FROM risk_state WHERE id=1"
+                            ).fetchone()[0]
+                            if self.connection.execute(
+                                "SELECT 1 FROM risk_state WHERE id=1"
+                            ).fetchone()
+                            else 0
+                        ),
+                    ),
+                )
+                self.connection.commit()
+                self._refresh_attributes()
+                return True
+            except (sqlite3.Error, ValueError, TypeError) as exc:
+                self.connection.rollback()
+                self.reconciled = False
+                self.recovery_error = str(exc)
+                raise

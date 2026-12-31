@@ -286,3 +286,181 @@ class TradeHistory:
                     item["entry_signals"] = None
             result.append(item)
         return result
+
+    def ensure_funding_reconciliation_table(self) -> None:
+        with self.connection:
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS funding_reconciliation "
+                "(trade_id TEXT PRIMARY KEY, first_attempt_at TEXT, "
+                "last_attempt_at TEXT, attempt_count INTEGER NOT NULL DEFAULT 0, "
+                "status TEXT NOT NULL, last_error TEXT NOT NULL DEFAULT '', "
+                "reason TEXT NOT NULL DEFAULT '', finalized_at TEXT)"
+            )
+
+    def provisional_funding_trades(self) -> list[dict]:
+        self.ensure_funding_reconciliation_table()
+        columns = {
+            row[1]
+            for row in self.connection.execute("PRAGMA table_info(trades)")
+        }
+        required = {
+            "trade_id", "entry_at", "closed_at", "symbol", "position_size",
+            "leverage", "entry", "exit", "known_trading_pnl",
+            "estimated_entry_fee", "estimated_exit_fee", "estimated_slippage",
+        }
+        if not required <= columns:
+            return []
+        rows = self.connection.execute(
+            "SELECT rowid,trade_id,symbol,entry_at,closed_at,entry,exit,"
+            "position_size,leverage,known_trading_pnl,estimated_entry_fee,"
+            "estimated_exit_fee,estimated_slippage,estimated_expenses,"
+            "funding_status,accounting_status FROM trades "
+            "WHERE net_pnl IS NULL AND accounting_status LIKE 'PROVISIONAL%'"
+        ).fetchall()
+        keys = (
+            "rowid", "trade_id", "symbol", "entry_at", "closed_at", "entry",
+            "exit", "position_size", "leverage", "known_trading_pnl",
+            "estimated_entry_fee", "estimated_exit_fee", "estimated_slippage",
+            "estimated_expenses", "funding_status", "accounting_status",
+        )
+        return [dict(zip(keys, row)) for row in rows]
+
+    def funding_reconciliation_state(self, trade_id: str) -> dict | None:
+        self.ensure_funding_reconciliation_table()
+        row = self.connection.execute(
+            "SELECT trade_id,first_attempt_at,last_attempt_at,attempt_count,"
+            "status,last_error,reason,finalized_at "
+            "FROM funding_reconciliation WHERE trade_id=?",
+            (trade_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return dict(zip(
+            (
+                "trade_id", "first_attempt_at", "last_attempt_at", "attempt_count",
+                "status", "last_error", "reason", "finalized_at",
+            ),
+            row,
+        ))
+
+    def record_funding_attempt(
+        self,
+        trade_id: str,
+        *,
+        status: str,
+        reason: str,
+        error: str = "",
+        finalized: bool = False,
+    ) -> None:
+        now = _utc_now()
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO funding_reconciliation "
+                "(trade_id,first_attempt_at,last_attempt_at,attempt_count,"
+                "status,last_error,reason,finalized_at) "
+                "VALUES (?,?,?,1,?,?,?,?) "
+                "ON CONFLICT(trade_id) DO UPDATE SET "
+                "last_attempt_at=excluded.last_attempt_at,"
+                "attempt_count=funding_reconciliation.attempt_count+1,"
+                "status=excluded.status,last_error=excluded.last_error,"
+                "reason=excluded.reason,"
+                "finalized_at=CASE WHEN excluded.finalized_at IS NULL "
+                "THEN funding_reconciliation.finalized_at "
+                "ELSE excluded.finalized_at END",
+                (
+                    trade_id,
+                    now,
+                    now,
+                    status,
+                    error,
+                    reason,
+                    now if finalized else None,
+                ),
+            )
+
+    def finalize_funding(
+        self,
+        trade_id: str,
+        *,
+        funding_amount: float,
+        funding_status: str,
+        funding_source: str,
+        settlement_count: int | None,
+        missing_count: int | None,
+    ) -> dict | None:
+        row = self.connection.execute(
+            "SELECT rowid,known_trading_pnl,estimated_entry_fee,"
+            "estimated_exit_fee,estimated_slippage,entry,exit,position_size,"
+            "leverage,accounting_status FROM trades WHERE trade_id=?",
+            (trade_id,),
+        ).fetchone()
+        if not row:
+            return None
+        (
+            rowid,
+            known,
+            entry_fee,
+            exit_fee,
+            slippage,
+            entry,
+            exit_price,
+            position_size,
+            leverage,
+            accounting_status,
+        ) = row
+        if str(accounting_status or "").upper().startswith("FINAL"):
+            return {"rowid": rowid, "net_pnl": None, "already_final": True}
+        known_pnl = (
+            float(known)
+            if known is not None
+            else float(row[1] or 0.0)
+        )
+        net_pnl = known_pnl - float(funding_amount)
+        estimated_expenses = (
+            (float(entry_fee or 0.0) + float(exit_fee or 0.0)
+             + float(slippage or 0.0) + float(funding_amount))
+        )
+        margin = (
+            float(position_size or 0.0)
+            * float(entry or 0.0)
+            / float(leverage or 1.0)
+        )
+        net_roi = net_pnl / margin * 100.0 if margin > 0 else None
+        gross_pnl = float(row[1] or 0.0) + (
+            float(entry_fee or 0.0)
+            + float(exit_fee or 0.0)
+            + float(slippage or 0.0)
+        ) if known is not None else None
+        with self.connection:
+            cursor = self.connection.execute(
+                "UPDATE trades SET net_pnl=?,funding=?,estimated_funding=?,"
+                "estimated_expenses=?,net_roi_pct=?,funding_status=?,"
+                "funding_source=?,funding_settlement_count=?,"
+                "funding_missing_settlement_count=?,funding_adjustment=?,"
+                "accounting_status='FINAL_NET' WHERE trade_id=? "
+                "AND net_pnl IS NULL",
+                (
+                    net_pnl,
+                    funding_amount,
+                    funding_amount,
+                    estimated_expenses,
+                    net_roi,
+                    funding_status,
+                    funding_source,
+                    settlement_count,
+                    missing_count,
+                    funding_amount,
+                    trade_id,
+                ),
+            )
+        if cursor.rowcount != 1:
+            final = self.connection.execute(
+                "SELECT net_pnl FROM trades WHERE trade_id=?",
+                (trade_id,),
+            ).fetchone()
+            return {
+                "rowid": rowid,
+                "net_pnl": float(final[0]) if final and final[0] is not None else None,
+                "already_final": True,
+            }
+        return {"rowid": rowid, "net_pnl": net_pnl, "already_final": False}

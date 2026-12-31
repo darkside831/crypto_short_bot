@@ -294,11 +294,28 @@ else:
     )
     if experiment["expense_unknown_trades"] or experiment["accounting_provisional_trades"]:
         st.warning(
-            f"Accounting is provisional for "
-            f"{experiment['accounting_provisional_trades']} trade(s); estimated "
-            f"expenses are unavailable for {experiment['expense_unknown_trades']} "
-            "trade(s). Reported P&L is not fully verified."
+            f"PROVISIONAL: "
+            f"{experiment['accounting_provisional_trades']} trade(s) in the "
+            f"High-Frequency Paper Experiment have unresolved funding; "
+            f"{experiment['expense_unknown_trades']} trade(s) lack estimated "
+            "expenses. Reported P&L is not fully verified."
         )
+        reconciliation_rows = [
+            {
+                "Trade ID": item["trade_id"],
+                "Status": item.get("status") or "MISSING DATA",
+                "Last attempt": item.get("last_attempt_at") or "Not attempted",
+                "Attempts": item.get("attempt_count") or 0,
+                "Reason": item.get("reason") or "Exchange funding history unavailable",
+            }
+            for item in experiment.get("funding_reconciliation", [])
+        ]
+        if reconciliation_rows:
+            st.dataframe(
+                reconciliation_rows,
+                hide_index=True,
+                alt="Funding reconciliation state for provisional high-frequency paper trades",
+            )
 
     positions = [
         {

@@ -29,6 +29,8 @@ from .research_strategy_engine import ResearchStrategySuite
 from .strategy_comparison import BingXHistoryStore
 from .strategy_selection import selected_variant
 from .credentials import redact_sensitive_text
+from .funding_reconciliation import reconcile_pending_funding
+from .storage import data_path
 
 
 def scan_once(
@@ -226,6 +228,20 @@ def wait_for_next_scan(runtime: RuntimeState, scan_started_clock: float, interva
         time.sleep(min(1.0, remaining))
 
 
+def _paper_reconciliation_paths() -> list:
+    return [
+        data_path(name)
+        for name in (
+            "crypto_short_bot.db",
+            "strategy_a_forward.db",
+            "strategy_b_fixed_forward.db",
+            "strategy_b_forward.db",
+            "strategy_d_forward.db",
+            "high_frequency_paper.db",
+        )
+    ]
+
+
 def run(
     paper: bool = True,
     testnet: bool = False,
@@ -271,6 +287,19 @@ def run(
         )
         runtime.set_status("error")
         raise
+
+    if paper:
+        try:
+            reconcile_pending_funding(
+                _paper_reconciliation_paths(),
+                exchange,
+                config=config,
+            )
+        except Exception as exc:
+            runtime.log_execution_error(
+                f"Funding reconciliation startup failed: "
+                f"{type(exc).__name__}: {redact_sensitive_text(exc)}"
+            )
 
     selected_live_variant = None
     if controlled_live_test:
@@ -488,6 +517,22 @@ def run(
 
             if runtime.get_status() in {"paused", "stopped"}:
                 continue
+
+            if paper:
+                try:
+                    reconcile_pending_funding(
+                        _paper_reconciliation_paths(),
+                        exchange,
+                        config=config,
+                        minimum_retry_seconds=float(
+                            config.get("funding_reconcile_retry_seconds", 300.0)
+                        ),
+                    )
+                except Exception as exc:
+                    runtime.log_execution_error(
+                        f"Funding reconciliation failed: "
+                        f"{type(exc).__name__}: {redact_sensitive_text(exc)}"
+                    )
 
             if forward_paper is not None:
                 try:

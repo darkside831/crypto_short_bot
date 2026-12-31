@@ -2720,6 +2720,15 @@ def read_high_frequency_status(
                 "signals_unresolved_after_restart"
             ],
             "recent_trades": history.recent(20),
+            "funding_reconciliation": [
+                history.funding_reconciliation_state(
+                    str(trade["trade_id"])
+                )
+                for trade in history.recent(100)
+                if trade["accounting_status"]
+                and str(trade["accounting_status"]).startswith("PROVISIONAL")
+                and history.funding_reconciliation_state(str(trade["trade_id"]))
+            ],
             "comparison": comparison,
         }
     finally:
