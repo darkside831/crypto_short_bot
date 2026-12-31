@@ -24,6 +24,7 @@ DATABASE_NAMES = (
     "high_frequency_paper.db",
     "strategy_a_shadow.db",
     "strategy_b_shadow.db",
+    "aggressive_paper.db",
 )
 
 

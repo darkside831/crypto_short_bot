@@ -22,6 +22,7 @@ from .bearish_continuation import (
 )
 from .controlled_live_test import ControlledLiveTest
 from .strategy_forward import (
+    AggressiveForwardPaper,
     HighFrequencyPaperExperiment,
     ShadowForwardPaper,
     StrategyForwardPaper,
@@ -366,6 +367,7 @@ def run(
     forward_paper = None
     high_frequency_paper = None
     shadow_paper = None
+    aggressive_paper = None
     research_suite = None
     if paper:
         monitor_exchange = exchange
@@ -398,6 +400,13 @@ def run(
                 operation_lock=operation_lock,
             )
             shadow_paper.start()
+        if config.get("aggressive_paper_enabled", True):
+            aggressive_paper = AggressiveForwardPaper(
+                config,
+                monitor_exchange,
+                operation_lock=operation_lock,
+            )
+            aggressive_paper.start()
         if config.get("high_frequency_paper_enabled", False):
             high_frequency_paper = HighFrequencyPaperExperiment(
                 config,
@@ -454,18 +463,24 @@ def run(
                 shadow_positions_active = bool(
                     shadow_paper and shadow_paper.has_open_positions()
                 )
+                aggressive_positions_active = bool(
+                    aggressive_paper and aggressive_paper.has_open_positions()
+                )
                 if research_suite:
                     research_suite.request_shutdown_when_flat()
                 if high_frequency_paper:
                     high_frequency_paper.request_shutdown_when_flat()
                 if shadow_paper:
                     shadow_paper.request_shutdown_when_flat()
+                if aggressive_paper:
+                    aggressive_paper.request_shutdown_when_flat()
                 if paper and (
                     broker.get_position()
                     or forward_positions_active
                     or research_positions_active
                     or high_frequency_positions_active
                     or shadow_positions_active
+                    or aggressive_positions_active
                 ):
                     runtime.update_status(
                         "running",
@@ -594,6 +609,21 @@ def run(
                     )
                     print(
                         "A/B SHADOW PAPER PROCESSING ERROR "
+                        f"{type(exc).__name__}: {safe_error}",
+                        flush=True,
+                    )
+            if aggressive_paper is not None:
+                try:
+                    aggressive_paper.process_signals(
+                        {"TOP LOSERS": candidates}
+                    )
+                except Exception as exc:
+                    safe_error = redact_sensitive_text(exc)
+                    runtime.log_execution_error(
+                        f"Aggressive paper processing failed: {safe_error}"
+                    )
+                    print(
+                        "AGGRESSIVE PAPER PROCESSING ERROR "
                         f"{type(exc).__name__}: {safe_error}",
                         flush=True,
                     )
@@ -1063,6 +1093,9 @@ def run(
         if shadow_paper is not None:
             shadow_paper.request_shutdown_when_flat()
             shadow_paper.join(timeout=5)
+        if aggressive_paper is not None:
+            aggressive_paper.request_shutdown_when_flat()
+            aggressive_paper.join(timeout=5)
         if paper_monitor is not None:
             paper_monitor.request_shutdown_when_flat()
             if not broker.get_position():

@@ -16,6 +16,8 @@ from crypto_short_bot.strategy_forward import (
     STRATEGY_DATABASES,
     SHADOW_STRATEGIES,
     read_shadow_status,
+    AGGRESSIVE_PAPER_STRATEGY,
+    read_aggressive_status,
     read_high_frequency_status,
     read_forward_status,
 )
@@ -221,6 +223,7 @@ experiment = read_high_frequency_status(
     original_risk=RISK,
     original_broker=BROKER,
 )
+aggressive = read_aggressive_status(CONFIG)
 if experiment:
     performance_rows.append({
         "Portfolio": "HIGH-FREQUENCY PAPER EXPERIMENT",
@@ -233,6 +236,19 @@ if experiment:
         "Maximum drawdown": float(experiment["maximum_drawdown_pct"]),
         "Completed trades": int(experiment["completed_trades"]),
         "View": "Forward shadow",
+    })
+if aggressive:
+    performance_rows.append({
+        "Portfolio": AGGRESSIVE_PAPER_STRATEGY,
+        "Net P&L": float(aggressive["net_pnl"]),
+        "Profit factor": (
+            float(aggressive["profit_factor"])
+            if aggressive["profit_factor"] is not None
+            else None
+        ),
+        "Maximum drawdown": float(aggressive["maximum_drawdown_pct"]),
+        "Completed trades": int(aggressive["completed_trades"]),
+        "View": "Forward aggressive",
     })
 
 performance_frame = pd.DataFrame(performance_rows)
@@ -289,6 +305,7 @@ for strategy, path in STRATEGY_DATABASES.items():
 for strategy, path in SHADOW_DATABASES.items():
     curve_paths[strategy] = path
 curve_paths["HIGH-FREQUENCY PAPER EXPERIMENT"] = data_path("high_frequency_paper.db")
+curve_paths[AGGRESSIVE_PAPER_STRATEGY] = data_path("aggressive_paper.db")
 selected_curves = st.multiselect(
     "Portfolios",
     list(curve_paths),
@@ -345,6 +362,15 @@ signal_rows.append({
         data_path("high_frequency_paper.db"),
     ),
 })
+aggressive_status = read_aggressive_status(CONFIG)
+if aggressive_status:
+    signal_rows.append({
+        "Portfolio": AGGRESSIVE_PAPER_STRATEGY,
+        "detected": aggressive_status["signals_detected"],
+        "qualified": None,
+        "accepted": aggressive_status["signals_accepted"],
+        "rejected": aggressive_status["signals_rejected"],
+    })
 for strategy, label in research_labels.items():
     status = research_status[strategy]
     signal_rows.append({
@@ -502,6 +528,20 @@ if experiment:
         "Wins": experiment_wins,
         "Losses": experiment_losses,
     })
+if aggressive_status:
+    aggressive_trades = forward_portfolio_trade_data(
+        data_path("aggressive_paper.db")
+    )
+    aggressive_wins = aggressive_losses = 0
+    if not aggressive_trades.empty and "net_pnl" in aggressive_trades:
+        known = aggressive_trades["net_pnl"].dropna()
+        aggressive_wins = int((known > 0).sum())
+        aggressive_losses = int((known < 0).sum())
+    win_loss_rows.append({
+        "Portfolio": AGGRESSIVE_PAPER_STRATEGY,
+        "Wins": aggressive_wins,
+        "Losses": aggressive_losses,
+    })
 win_loss_frame = pd.DataFrame(win_loss_rows)
 if "Losses" not in win_loss_frame:
     win_loss_frame["Losses"] = 0
@@ -620,6 +660,60 @@ st.dataframe(
     hide_index=True,
     alt="Original A and B portfolios compared with independent shadow portfolios",
 )
+
+st.subheader("AGGRESSIVE PAPER EXPERIMENT")
+aggressive = read_aggressive_status(CONFIG)
+if not aggressive:
+    st.info(
+        "The aggressive paper experiment has not initialized yet. "
+        "It uses the exact Top Losers trailing strategy with a training-selected "
+        "65-point entry threshold."
+    )
+else:
+    st.caption(
+        "Training-selected threshold: "
+        f"{aggressive['minimum_entry_score']} points. "
+        f"Selection basis: {aggressive['selection_basis']}."
+    )
+    with st.container(horizontal=True):
+        st.metric("Starting capital", f"${aggressive['starting_capital']:.2f}", border=True)
+        st.metric("Available capital", f"${aggressive['active_capital']:.4f}", border=True)
+        st.metric("Reserved margin", f"${aggressive['reserved_margin']:.4f}", border=True)
+        st.metric("Open positions", str(aggressive["position_count"]), border=True)
+        st.metric("Completed trades", str(aggressive["completed_trades"]), border=True)
+    with st.container(horizontal=True):
+        st.metric("Net P&L", f"${aggressive['net_pnl']:.4f}", border=True)
+        st.metric(
+            "Unrealized P&L",
+            f"${aggressive['unrealized_pnl']:.4f}",
+            border=True,
+        )
+        st.metric(
+            "Profit factor",
+            (
+                f"{aggressive['profit_factor']:.3f}"
+                if aggressive["profit_factor"] is not None
+                else "N/A"
+            ),
+            border=True,
+        )
+        st.metric(
+            "Maximum drawdown",
+            f"{aggressive['maximum_drawdown_pct']:.2f}%",
+            border=True,
+        )
+        st.metric(
+            "Unresolved trades",
+            str(aggressive["provisional_trades"]),
+            border=True,
+        )
+    st.caption(
+        "Signals: "
+        f"{aggressive['signals_detected']} detected / "
+        f"{aggressive['signals_accepted']} accepted / "
+        f"{aggressive['signals_rejected']} rejected; "
+        f"{aggressive['duplicate_signals_suppressed']} duplicate observations suppressed."
+    )
 
 
 def _historical_test(strategy: str, report: dict | None) -> dict | None:

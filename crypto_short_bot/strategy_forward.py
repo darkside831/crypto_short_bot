@@ -24,6 +24,7 @@ STRATEGY_C = "C: BEARISH CONTINUATION + TRAILING"
 STRATEGY_D = "D: BEARISH CONTINUATION + FIXED TP/SL"
 STRATEGY_A_SHADOW = "A-SHADOW: TOP LOSERS + TRAILING"
 STRATEGY_B_SHADOW = "B-SHADOW: TOP LOSERS + FIXED TP/SL"
+AGGRESSIVE_PAPER_STRATEGY = "AGGRESSIVE PAPER: TOP LOSERS + TRAILING"
 HIGH_FREQUENCY_STRATEGY = "HIGH-FREQUENCY PAPER EXPERIMENT"
 STRATEGIES = (STRATEGY_A, STRATEGY_B, STRATEGY_C, STRATEGY_D)
 SHADOW_STRATEGIES = (STRATEGY_A_SHADOW, STRATEGY_B_SHADOW)
@@ -38,6 +39,7 @@ SHADOW_DATABASES = {
     STRATEGY_A_SHADOW: data_path("strategy_a_shadow.db"),
     STRATEGY_B_SHADOW: data_path("strategy_b_shadow.db"),
 }
+AGGRESSIVE_PAPER_DATABASE = data_path("aggressive_paper.db")
 STRATEGY_FAMILY = {
     STRATEGY_A: "TOP LOSERS",
     STRATEGY_B: "TOP LOSERS",
@@ -46,6 +48,7 @@ STRATEGY_FAMILY = {
     HIGH_FREQUENCY_STRATEGY: "TOP LOSERS",
     STRATEGY_A_SHADOW: "TOP LOSERS",
     STRATEGY_B_SHADOW: "TOP LOSERS",
+    AGGRESSIVE_PAPER_STRATEGY: "TOP LOSERS",
 }
 EXIT_MODE = {
     STRATEGY_A: "trailing",
@@ -55,6 +58,7 @@ EXIT_MODE = {
     HIGH_FREQUENCY_STRATEGY: "trailing",
     STRATEGY_A_SHADOW: "trailing",
     STRATEGY_B_SHADOW: "fixed",
+    AGGRESSIVE_PAPER_STRATEGY: "trailing",
 }
 
 
@@ -2878,6 +2882,250 @@ class ShadowForwardPaper(StrategyForwardPaper):
                     ),
                 )
                 connection.commit()
+
+
+class AggressiveForwardPaper(StrategyForwardPaper):
+    """Isolated lower-threshold top-losers paper experiment."""
+
+    def __init__(self, config: dict, exchange, operation_lock=None):
+        aggressive_threshold = float(
+            config.get("aggressive_paper_minimum_entry_score", 65.0)
+        )
+        if aggressive_threshold >= float(config["minimum_entry_score"]):
+            raise ValueError(
+                "aggressive paper threshold must be lower than the original threshold"
+            )
+        aggressive_config = {
+            **config,
+            "paper_trading": True,
+            "live_trading_enabled": False,
+            "starting_active_capital": 8.0,
+            "saved_profits": 0.0,
+            "minimum_entry_score": aggressive_threshold,
+            "forward_max_positions": int(
+                config.get("aggressive_paper_max_positions", 10)
+            ),
+            "forward_max_position_margin_pct": float(
+                config.get("forward_max_position_margin_pct", 8.0)
+            ),
+            "forward_record_research_signals": False,
+        }
+        super().__init__(
+            aggressive_config,
+            exchange,
+            operation_lock,
+            strategies=(AGGRESSIVE_PAPER_STRATEGY,),
+            database_paths={
+                AGGRESSIVE_PAPER_STRATEGY: AGGRESSIVE_PAPER_DATABASE,
+            },
+        )
+        self.account = self.accounts[AGGRESSIVE_PAPER_STRATEGY]
+        self.book: _PortfolioBook = self.account["book"]
+        self.connection = self.book.connection
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS aggressive_metadata "
+            "(key TEXT PRIMARY KEY,value TEXT NOT NULL)"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS aggressive_signal_ledger "
+            "(symbol TEXT NOT NULL,source_candle_at INTEGER NOT NULL,"
+            "observed_at TEXT NOT NULL,score REAL NOT NULL,"
+            "status TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',"
+            "position_id TEXT,PRIMARY KEY(symbol,source_candle_at))"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS aggressive_comparison_snapshots "
+            "(id INTEGER PRIMARY KEY AUTOINCREMENT,observed_at TEXT NOT NULL,"
+            "equity REAL NOT NULL,margin REAL NOT NULL,"
+            "unrealized_pnl REAL NOT NULL)"
+        )
+        self.connection.executemany(
+            "INSERT OR IGNORE INTO aggressive_metadata(key,value) VALUES (?,?)",
+            (
+                ("started_at", _utc_now()),
+                ("starting_capital", "8.0"),
+                ("minimum_entry_score", str(aggressive_threshold)),
+                ("selection_basis", "training-window 65-point candidate; forward not used for selection"),
+                ("original_strategy", "A: TOP LOSERS + TRAILING"),
+                ("status", "PAPER_ONLY"),
+            ),
+        )
+        self.connection.commit()
+
+    def process_signals(self, strategy_candidates: dict[str, list]) -> None:
+        candidates = [
+            replace(
+                item,
+                rejection_reasons=tuple(item.rejection_reasons),
+            )
+            for item in strategy_candidates.get("TOP LOSERS", [])
+        ]
+        observed_at = _utc_now()
+        duplicate_ids: set[int] = set()
+        ledger_keys: dict[int, tuple[str, int] | None] = {}
+        with self.book.lock, self.connection:
+            for candidate in candidates:
+                candle_times = [
+                    int(timestamp)
+                    for timestamp, _ in candidate.market_returns
+                ]
+                if not candle_times:
+                    ledger_keys[id(candidate)] = None
+                    continue
+                source_candle = max(candle_times)
+                ledger_keys[id(candidate)] = (candidate.symbol, source_candle)
+                cursor = self.connection.execute(
+                    "INSERT OR IGNORE INTO aggressive_signal_ledger "
+                    "(symbol,source_candle_at,observed_at,score,status) "
+                    "VALUES (?,?,?,?, 'PENDING')",
+                    (
+                        candidate.symbol,
+                        source_candle,
+                        observed_at,
+                        float(candidate.score),
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    duplicate_ids.add(id(candidate))
+        before = {
+            position["position_id"]
+            for position in self.book.positions()
+        }
+        super().process_signals({"TOP LOSERS": candidates})
+        after = self.book.positions()
+        opened = {
+            position["symbol"]: position
+            for position in after
+            if position["position_id"] not in before
+        }
+        with self.book.lock, self.connection:
+            for candidate in candidates:
+                key = ledger_keys[id(candidate)]
+                if key is None:
+                    continue
+                symbol, source_candle = key
+                position = opened.get(symbol)
+                if position:
+                    status = "ACCEPTED"
+                    reason = ""
+                    position_id = position["position_id"]
+                elif id(candidate) in duplicate_ids:
+                    status = "DUPLICATE_SUPPRESSED"
+                    reason = "completed-candle signal already processed"
+                    position_id = None
+                else:
+                    status = "REJECTED"
+                    reason = "; ".join(candidate.rejection_reasons)
+                    position_id = None
+                self.connection.execute(
+                    "UPDATE aggressive_signal_ledger SET status=?,reason=?,"
+                    "position_id=? WHERE symbol=? AND source_candle_at=?",
+                    (
+                        status,
+                        reason,
+                        position_id,
+                        symbol,
+                        source_candle,
+                    ),
+                )
+            exposure = self.book.save_exposure_snapshot(
+                self.account["risk"]
+            )
+            self.connection.execute(
+                "INSERT INTO aggressive_comparison_snapshots "
+                "(observed_at,equity,margin,unrealized_pnl) "
+                "VALUES (?,?,?,?)",
+                (
+                    observed_at,
+                    float(exposure["equity"]),
+                    float(exposure["margin_exposure"]),
+                    float(exposure["unrealized_net_estimate"]),
+                ),
+            )
+            self.connection.commit()
+
+
+def read_aggressive_status(config: dict) -> dict | None:
+    path = AGGRESSIVE_PAPER_DATABASE
+    if not path.exists():
+        return None
+    account_config = {
+        **config,
+        "paper_trading": True,
+        "live_trading_enabled": False,
+        "starting_active_capital": 8.0,
+        "saved_profits": 0.0,
+        "minimum_entry_score": float(
+            config.get("aggressive_paper_minimum_entry_score", 65.0)
+        ),
+    }
+    book = _PortfolioBook(
+        path,
+        AGGRESSIVE_PAPER_STRATEGY,
+        account_config,
+    )
+    history = TradeHistory(path)
+    risk = RiskManager(account_config, path)
+    try:
+        positions = book.positions()
+        stats = history.statistics()
+        exposure = book.save_exposure_snapshot(risk)
+        risk_allowed, risk_reason = risk.can_enter()
+        meta = dict(
+            book.connection.execute(
+                "SELECT key,value FROM aggressive_metadata"
+            ).fetchall()
+        ) if book.connection.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type='table' AND name='aggressive_metadata'"
+        ).fetchone() else {}
+        counts = book.connection.execute(
+            "SELECT COUNT(*),"
+            "SUM(CASE WHEN status='ACCEPTED' THEN 1 ELSE 0 END),"
+            "SUM(CASE WHEN status='REJECTED' THEN 1 ELSE 0 END),"
+            "SUM(CASE WHEN status='DUPLICATE_SUPPRESSED' THEN 1 ELSE 0 END) "
+            "FROM aggressive_signal_ledger"
+        ).fetchone() if book.connection.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type='table' AND name='aggressive_signal_ledger'"
+        ).fetchone() else (0, 0, 0, 0)
+        return {
+            "strategy": AGGRESSIVE_PAPER_STRATEGY,
+            "started_at": meta.get("started_at"),
+            "starting_capital": 8.0,
+            "active_capital": risk.active_capital,
+            "saved_profits": risk.saved_profits,
+            "reserved_margin": float(exposure["margin_exposure"]),
+            "available_margin": max(
+                0.0,
+                float(risk.active_capital) - float(exposure["margin_exposure"]),
+            ),
+            "notional_exposure": float(exposure["notional_exposure"]),
+            "position_count": len(positions),
+            "completed_trades": stats["total_trades"],
+            "win_rate_pct": stats["win_rate"],
+            "net_pnl": stats["net_pnl"],
+            "profit_factor": stats["profit_factor"],
+            "maximum_drawdown_pct": exposure["maximum_drawdown_pct"],
+            "estimated_expenses": stats["estimated_expenses"],
+            "provisional_trades": stats["unresolved_accounting_trades"],
+            "signals_detected": int(counts[0] or 0),
+            "signals_accepted": int(counts[1] or 0),
+            "signals_rejected": int(counts[2] or 0),
+            "duplicate_signals_suppressed": int(counts[3] or 0),
+            "entry_block_reason": risk_reason if not risk_allowed else "",
+            "unrealized_pnl": exposure["unrealized_net_estimate"],
+            "recent_trades": history.recent(20),
+            "minimum_entry_score": meta.get("minimum_entry_score", "65"),
+            "selection_basis": meta.get(
+                "selection_basis",
+                "training-window 65-point candidate; forward not used for selection",
+            ),
+        }
+    finally:
+        book.connection.close()
+        history.connection.close()
+        risk.connection.close()
 
 
 def read_shadow_status(config: dict) -> dict:

@@ -9,6 +9,9 @@ from crypto_short_bot.strategy_forward import (
     HIGH_FREQUENCY_STRATEGY,
     SHADOW_DATABASES,
     SHADOW_STRATEGIES,
+    AGGRESSIVE_PAPER_DATABASE,
+    AGGRESSIVE_PAPER_STRATEGY,
+    AggressiveForwardPaper,
     STRATEGY_A_SHADOW,
     STRATEGY_B_SHADOW,
     STRATEGY_A,
@@ -133,6 +136,41 @@ def _close_high_frequency_paper(experiment, original_risk, original_broker):
         account["runtime"].connection.close()
     original_risk.connection.close()
     original_broker.connection.close()
+
+
+def _aggressive_paper(tmp_path, monkeypatch):
+    database = tmp_path / "aggressive.db"
+    monkeypatch.setattr(
+        "crypto_short_bot.strategy_forward.AGGRESSIVE_PAPER_DATABASE",
+        database,
+    )
+    return AggressiveForwardPaper(
+        {
+            **CONFIG,
+            "aggressive_paper_minimum_entry_score": 65.0,
+            "aggressive_paper_max_positions": 10,
+        },
+        FakeExchange(),
+    )
+
+
+def test_aggressive_paper_is_isolated_and_uses_lower_training_threshold(
+    tmp_path, monkeypatch
+):
+    aggressive = _aggressive_paper(tmp_path, monkeypatch)
+    status = aggressive.status()
+    account = aggressive.accounts[AGGRESSIVE_PAPER_STRATEGY]
+
+    assert account["risk"].active_capital == pytest.approx(8.0)
+    assert account["risk"].saved_profits == pytest.approx(0.0)
+    assert aggressive.config["minimum_entry_score"] == pytest.approx(65.0)
+    assert status[AGGRESSIVE_PAPER_STRATEGY]["position_count"] == 0
+
+    for account in aggressive.accounts.values():
+        account["book"].connection.close()
+        account["history"].connection.close()
+        account["risk"].connection.close()
+        account["runtime"].connection.close()
 
 
 def _shadow_paper(tmp_path, monkeypatch):

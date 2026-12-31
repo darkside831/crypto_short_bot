@@ -162,6 +162,22 @@ def test_precomputed_strategy_b_score_matches_signal_rules():
 
 def test_research_filters_use_fixed_confirmation_and_cost_cutoffs():
     assert _entry_filter_rejection(
+        "relaxed_confirmation",
+        {"score": 64.99, "minimum_score": 75},
+        "ALT/USDT:USDT",
+        {},
+        fee_rate=0.0005,
+        slippage_bps=5,
+    ) == "score_below_training_selected_65"
+    assert _entry_filter_rejection(
+        "relaxed_confirmation",
+        {"score": 65.0, "minimum_score": 75},
+        "ALT/USDT:USDT",
+        {},
+        fee_rate=0.0005,
+        slippage_bps=5,
+    ) is None
+    assert _entry_filter_rejection(
         "stronger_confirmation",
         {"score": 84.99, "minimum_score": 75},
         "ALT/USDT:USDT",

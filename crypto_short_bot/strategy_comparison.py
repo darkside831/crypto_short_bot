@@ -66,6 +66,7 @@ VARIANT_D = "D: BEARISH CONTINUATION + FIXED TP/SL"
 VARIANTS = (VARIANT_A, VARIANT_B, VARIANT_C, VARIANT_D)
 ENTRY_FILTERS = (
     "baseline",
+    "relaxed_confirmation",
     "stronger_confirmation",
     "relative_liquidity_proxy",
     "cost_to_volatility",
@@ -679,6 +680,10 @@ def _entry_filter_rejection(
     slippage_bps: float,
 ) -> str | None:
     if entry_filter == "baseline":
+        return None
+    if entry_filter == "relaxed_confirmation":
+        if float(detail["score"]) < 65.0:
+            return "score_below_training_selected_65"
         return None
     if entry_filter == "stronger_confirmation":
         if float(detail["score"]) < float(detail.get("minimum_score", 75.0)) + 10.0:
@@ -2641,6 +2646,11 @@ def run_entry_filter_research(
             },
             "filter_definitions": {
                 "baseline": "Original Strategy A entry rules without an added filter.",
+                "relaxed_confirmation": (
+                    "Training-selected research threshold: require an existing "
+                    "score of at least 65 instead of the original 75. This is "
+                    "an experiment only and is not a promoted strategy."
+                ),
                 "stronger_confirmation": (
                     "Require an existing score at least 10 points above the "
                     "configured minimum; with the current 75-point minimum this "

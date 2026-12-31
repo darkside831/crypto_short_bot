@@ -164,6 +164,20 @@ available but are disabled by default in `config.json`. Enable them explicitly
 only when those independent observations are needed. The Market Research page
 also keeps its live collector off until the user enables it.
 
+### Aggressive paper experiment
+
+An optional `AGGRESSIVE PAPER: TOP LOSERS + TRAILING` portfolio is available
+with its own `8 USDT` starting capital and `aggressive_paper.db` history.
+It uses the exact existing Top Losers trailing strategy and protections, but
+starts at a frozen training-selected 65-point entry threshold instead of the
+original 75-point threshold. The cached 70/30 training-window comparison found
+that this threshold matched baseline acceptance in that short window; it did
+not establish an edge or prove that forward trade frequency will increase.
+The experiment does not relax liquidity, stale-candle, stop, margin, loss,
+funding, or accounting safeguards. It is disabled or enabled only through
+`aggressive_paper_enabled` and is not used to validate or promote the original
+strategy.
+
 ### Independent A/B shadow paper portfolios
 
 The forward paper engine also runs `A-SHADOW` and `B-SHADOW`, independent $8
