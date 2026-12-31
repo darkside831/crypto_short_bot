@@ -137,7 +137,11 @@ for strategy, label in research_labels.items():
     activity_rows.append({
         "Strategy": label,
         "Status": activity_status,
-        "Last successful scan": status.get("last_scan_at") or "No scan recorded",
+        "Last successful scan": (
+            status.get("last_scan_utc")
+            or status.get("last_scan_at")
+            or "No scan recorded"
+        ),
         "Signals detected": status.get("signals_detected", status.get("signal_observations", 0)),
         "Signals accepted": status.get("signals_accepted", 0),
         "Signals rejected": status.get("signals_rejected", 0),

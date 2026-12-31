@@ -7,6 +7,7 @@ import time
 from crypto_short_bot import research_strategy_engine as engine_module
 from crypto_short_bot import research_portfolio as portfolio_module
 from crypto_short_bot.research_portfolio import ResearchPortfolio
+from crypto_short_bot.research_portfolio import utc_timestamp_display
 from crypto_short_bot.research_strategies import (
     STRATEGY_E,
     STRATEGY_F,
@@ -101,6 +102,19 @@ def _no_signal(*_args, **_kwargs):
         "reasons": ["no test signal"],
         "conditions": {},
     }
+
+
+def test_research_timestamp_normalizes_utc_and_does_not_shift_instant():
+    display = utc_timestamp_display("2026-12-31T06:04:27.372844+00:00")
+
+    assert display["utc"] == "2026-12-31T06:04:27Z"
+    assert display["local"].startswith("2026-12-31")
+
+
+def test_naive_research_timestamp_is_treated_as_utc():
+    display = utc_timestamp_display("2026-12-31 06:04:27")
+
+    assert display["utc"] == "2026-12-31T06:04:27Z"
 
 
 def test_research_suite_opens_and_closes_paper_position_on_stop(

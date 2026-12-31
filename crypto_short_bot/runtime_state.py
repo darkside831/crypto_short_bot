@@ -129,7 +129,7 @@ class RuntimeState:
         scanner_status: str = "ok",
         next_scan: str = "",
     ) -> None:
-        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
         losers = [
             {
                 "symbol": str(item["symbol"]),

@@ -35,6 +35,24 @@ def _now_iso() -> str:
     return _now().isoformat()
 
 
+def utc_timestamp_display(value: str | None) -> dict[str, str | None]:
+    """Normalize persisted timestamps for UTC/internal and local/dashboard use."""
+    if not value:
+        return {"utc": None, "local": None}
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        utc_value = parsed.astimezone(timezone.utc)
+        local_value = utc_value.astimezone()
+        return {
+            "utc": utc_value.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "local": local_value.isoformat(timespec="seconds"),
+        }
+    except (TypeError, ValueError, OverflowError):
+        return {"utc": None, "local": None}
+
+
 class ResearchPortfolio:
     """Isolated, paper-only account for one frozen research strategy."""
 
@@ -804,8 +822,13 @@ class ResearchPortfolio:
         ).fetchone()
         latest_signal = None
         if latest_signal_row:
+            observed_display = utc_timestamp_display(
+                str(latest_signal_row["observed_at"])
+            )
             latest_signal = {
                 "observed_at": latest_signal_row["observed_at"],
+                "observed_at_utc": observed_display["utc"],
+                "observed_at_local": observed_display["local"],
                 "symbols": json.loads(latest_signal_row["symbols_json"]),
                 "direction": latest_signal_row["direction"],
                 "qualified": bool(latest_signal_row["qualified"]),
@@ -907,6 +930,9 @@ def read_research_status(config: dict) -> dict[str, dict]:
         portfolio.close()
         status["engine_process_running"] = engine_running
         last_scan_at = status.get("last_scan_at")
+        scan_display = utc_timestamp_display(last_scan_at)
+        status["last_scan_utc"] = scan_display["utc"]
+        status["last_scan_local"] = scan_display["local"]
         if not engine_running:
             status["status"] = "BLOCKED"
             status["last_error"] = (

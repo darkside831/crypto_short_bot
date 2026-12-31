@@ -76,6 +76,7 @@ def test_scan_snapshot_persists_market_observations(tmp_path):
     assert snapshot["best_score"] == 71.5
     assert snapshot["no_trade_reason"] == "No candidate qualified"
     assert snapshot["next_scan"] == "2026-01-01T00:01:00+00:00"
+    assert snapshot["last_scan"].endswith("Z")
 def test_market_scan_health_rejects_stale_success_and_reports_fresh_errors():
     now = datetime.now(timezone.utc)
 

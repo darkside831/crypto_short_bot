@@ -3,7 +3,7 @@ import atexit
 import os
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from .config import load_config
@@ -466,7 +466,7 @@ def run(
                 )
                 return
 
-            scan_started = datetime.now().astimezone()
+            scan_started = datetime.now(timezone.utc)
             scan_started_clock = time.monotonic()
             try:
                 candidates, forward_candidates, high_frequency_candidates = (
@@ -484,7 +484,7 @@ def run(
                 )
             except Exception as exc:
                 next_scan = (
-                    datetime.now().astimezone()
+                    datetime.now(timezone.utc)
                     + timedelta(seconds=int(config["scan_interval_seconds"]))
                 ).isoformat(timespec="seconds")
                 safe_error = redact_sensitive_text(exc)
@@ -611,7 +611,7 @@ def run(
                 for candidate in candidates[:10]
             ]
             next_scan = (
-                datetime.now().astimezone()
+                datetime.now(timezone.utc)
                 + timedelta(seconds=int(config["scan_interval_seconds"]))
             ).isoformat(timespec="seconds")
             best = qualified[0] if qualified else (
