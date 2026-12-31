@@ -23,6 +23,7 @@ from .bearish_continuation import (
 from .controlled_live_test import ControlledLiveTest
 from .strategy_forward import (
     HighFrequencyPaperExperiment,
+    ShadowForwardPaper,
     StrategyForwardPaper,
 )
 from .research_strategy_engine import ResearchStrategySuite
@@ -364,6 +365,7 @@ def run(
     paper_monitor = None
     forward_paper = None
     high_frequency_paper = None
+    shadow_paper = None
     research_suite = None
     if paper:
         monitor_exchange = exchange
@@ -389,6 +391,13 @@ def run(
                 operation_lock=operation_lock,
             )
             forward_paper.start()
+        if config.get("shadow_paper_enabled", True):
+            shadow_paper = ShadowForwardPaper(
+                config,
+                monitor_exchange,
+                operation_lock=operation_lock,
+            )
+            shadow_paper.start()
         if config.get("high_frequency_paper_enabled", True):
             high_frequency_paper = HighFrequencyPaperExperiment(
                 config,
@@ -442,15 +451,21 @@ def run(
                     high_frequency_paper
                     and high_frequency_paper.has_open_positions()
                 )
+                shadow_positions_active = bool(
+                    shadow_paper and shadow_paper.has_open_positions()
+                )
                 if research_suite:
                     research_suite.request_shutdown_when_flat()
                 if high_frequency_paper:
                     high_frequency_paper.request_shutdown_when_flat()
+                if shadow_paper:
+                    shadow_paper.request_shutdown_when_flat()
                 if paper and (
                     broker.get_position()
                     or forward_positions_active
                     or research_positions_active
                     or high_frequency_positions_active
+                    or shadow_positions_active
                 ):
                     runtime.update_status(
                         "running",
@@ -564,6 +579,21 @@ def run(
                     )
                     print(
                         "HIGH-FREQUENCY PAPER PROCESSING ERROR "
+                        f"{type(exc).__name__}: {safe_error}",
+                        flush=True,
+                    )
+            if shadow_paper is not None:
+                try:
+                    shadow_paper.process_signals(
+                        {"TOP LOSERS": candidates}
+                    )
+                except Exception as exc:
+                    safe_error = redact_sensitive_text(exc)
+                    runtime.log_execution_error(
+                        f"A/B shadow paper processing failed: {safe_error}"
+                    )
+                    print(
+                        "A/B SHADOW PAPER PROCESSING ERROR "
                         f"{type(exc).__name__}: {safe_error}",
                         flush=True,
                     )
@@ -1030,6 +1060,9 @@ def run(
         if high_frequency_paper is not None:
             high_frequency_paper.request_shutdown_when_flat()
             high_frequency_paper.join(timeout=5)
+        if shadow_paper is not None:
+            shadow_paper.request_shutdown_when_flat()
+            shadow_paper.join(timeout=5)
         if paper_monitor is not None:
             paper_monitor.request_shutdown_when_flat()
             if not broker.get_position():

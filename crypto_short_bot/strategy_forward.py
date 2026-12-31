@@ -22,8 +22,11 @@ STRATEGY_A = "A: TOP LOSERS + TRAILING"
 STRATEGY_B = "B: TOP LOSERS + FIXED TP/SL"
 STRATEGY_C = "C: BEARISH CONTINUATION + TRAILING"
 STRATEGY_D = "D: BEARISH CONTINUATION + FIXED TP/SL"
+STRATEGY_A_SHADOW = "A-SHADOW: TOP LOSERS + TRAILING"
+STRATEGY_B_SHADOW = "B-SHADOW: TOP LOSERS + FIXED TP/SL"
 HIGH_FREQUENCY_STRATEGY = "HIGH-FREQUENCY PAPER EXPERIMENT"
 STRATEGIES = (STRATEGY_A, STRATEGY_B, STRATEGY_C, STRATEGY_D)
+SHADOW_STRATEGIES = (STRATEGY_A_SHADOW, STRATEGY_B_SHADOW)
 HIGH_FREQUENCY_DATABASE = data_path("high_frequency_paper.db")
 STRATEGY_DATABASES = {
     STRATEGY_A: data_path("strategy_a_forward.db"),
@@ -31,12 +34,18 @@ STRATEGY_DATABASES = {
     STRATEGY_C: data_path("strategy_b_forward.db"),
     STRATEGY_D: data_path("strategy_d_forward.db"),
 }
+SHADOW_DATABASES = {
+    STRATEGY_A_SHADOW: data_path("strategy_a_shadow.db"),
+    STRATEGY_B_SHADOW: data_path("strategy_b_shadow.db"),
+}
 STRATEGY_FAMILY = {
     STRATEGY_A: "TOP LOSERS",
     STRATEGY_B: "TOP LOSERS",
     STRATEGY_C: "BEARISH CONTINUATION",
     STRATEGY_D: "BEARISH CONTINUATION",
     HIGH_FREQUENCY_STRATEGY: "TOP LOSERS",
+    STRATEGY_A_SHADOW: "TOP LOSERS",
+    STRATEGY_B_SHADOW: "TOP LOSERS",
 }
 EXIT_MODE = {
     STRATEGY_A: "trailing",
@@ -44,6 +53,8 @@ EXIT_MODE = {
     STRATEGY_C: "trailing",
     STRATEGY_D: "fixed",
     HIGH_FREQUENCY_STRATEGY: "trailing",
+    STRATEGY_A_SHADOW: "trailing",
+    STRATEGY_B_SHADOW: "fixed",
 }
 
 
@@ -2735,6 +2746,241 @@ def read_high_frequency_status(
         book.connection.close()
         history.connection.close()
         risk.connection.close()
+
+
+class ShadowForwardPaper(StrategyForwardPaper):
+    """Two independent A/B shadow portfolios using shared forward-paper logic."""
+
+    def __init__(self, config: dict, exchange, operation_lock=None):
+        shadow_config = {
+            **config,
+            "paper_trading": True,
+            "live_trading_enabled": False,
+            "starting_active_capital": 8.0,
+            "saved_profits": 0.0,
+        }
+        super().__init__(
+            shadow_config,
+            exchange,
+            operation_lock,
+            strategies=SHADOW_STRATEGIES,
+            database_paths=SHADOW_DATABASES,
+        )
+        for strategy, account in self.accounts.items():
+            connection = account["book"].connection
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS shadow_metadata "
+                "(key TEXT PRIMARY KEY,value TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS shadow_signal_ledger "
+                "(strategy TEXT NOT NULL,symbol TEXT NOT NULL,"
+                "source_candle_at INTEGER NOT NULL,observed_at TEXT NOT NULL,"
+                "score REAL NOT NULL,status TEXT NOT NULL,"
+                "rejection_reason TEXT NOT NULL DEFAULT '',position_id TEXT,"
+                "PRIMARY KEY(strategy,symbol,source_candle_at))"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS shadow_comparison_snapshots "
+                "(id INTEGER PRIMARY KEY AUTOINCREMENT,observed_at TEXT NOT NULL,"
+                "equity REAL NOT NULL,margin REAL NOT NULL,"
+                "unrealized_pnl REAL NOT NULL)"
+            )
+            connection.executemany(
+                "INSERT OR IGNORE INTO shadow_metadata(key,value) VALUES (?,?)",
+                (
+                    ("started_at", _utc_now()),
+                    ("starting_capital", "8.0"),
+                    ("strategy_equivalence", strategy),
+                ),
+            )
+            connection.commit()
+
+    def process_signals(self, strategy_candidates: dict[str, list]) -> None:
+        candidates = [
+            replace(
+                item,
+                rejection_reasons=tuple(item.rejection_reasons),
+            )
+            for item in strategy_candidates.get("TOP LOSERS", [])
+        ]
+        observed_at = _utc_now()
+        duplicate_ids: dict[str, set[int]] = {
+            strategy: set() for strategy in self.accounts
+        }
+        ledger_keys: dict[int, tuple[str, int] | None] = {}
+
+        for strategy, account in self.accounts.items():
+            connection = account["book"].connection
+            for candidate in candidates:
+                candle_times = [
+                    int(timestamp)
+                    for timestamp, _ in candidate.market_returns
+                ]
+                if not candle_times:
+                    ledger_keys[id(candidate)] = None
+                    continue
+                source_candle = max(candle_times)
+                ledger_keys[id(candidate)] = (candidate.symbol, source_candle)
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO shadow_signal_ledger "
+                    "(strategy,symbol,source_candle_at,observed_at,score,status)"
+                    " VALUES (?,?,?,?,?, 'PENDING')",
+                    (
+                        strategy,
+                        candidate.symbol,
+                        source_candle,
+                        observed_at,
+                        float(candidate.score),
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    duplicate_ids[strategy].add(id(candidate))
+            connection.commit()
+
+        before = {
+            strategy: {
+                position["position_id"]
+                for position in account["book"].positions()
+            }
+            for strategy, account in self.accounts.items()
+        }
+        super().process_signals({"TOP LOSERS": candidates})
+
+        for strategy, account in self.accounts.items():
+            connection = account["book"].connection
+            after = account["book"].positions()
+            opened = {
+                position["symbol"]: position
+                for position in after
+                if position["position_id"] not in before[strategy]
+            }
+            with account["book"].lock, connection:
+                for candidate in candidates:
+                    key = ledger_keys[id(candidate)]
+                    if key is None:
+                        continue
+                    symbol, source_candle = key
+                    position = opened.get(symbol)
+                    if position:
+                        status = "ACCEPTED"
+                        reason = ""
+                        position_id = position["position_id"]
+                    elif id(candidate) in duplicate_ids[strategy]:
+                        status = "DUPLICATE_SUPPRESSED"
+                        reason = "completed-candle signal already processed"
+                        position_id = None
+                    else:
+                        status = "REJECTED"
+                        reason = "; ".join(candidate.rejection_reasons)
+                        position_id = None
+                    connection.execute(
+                        "UPDATE shadow_signal_ledger SET status=?,"
+                        "rejection_reason=?,position_id=? "
+                        "WHERE strategy=? AND symbol=? AND source_candle_at=?",
+                        (
+                            status,
+                            reason,
+                            position_id,
+                            strategy,
+                            symbol,
+                            source_candle,
+                        ),
+                    )
+
+                exposure = account["book"].save_exposure_snapshot(account["risk"])
+                connection.execute(
+                    "INSERT INTO shadow_comparison_snapshots "
+                    "(observed_at,equity,margin,unrealized_pnl) "
+                    "VALUES (?,?,?,?)",
+                    (
+                        observed_at,
+                        float(exposure["equity"]),
+                        float(exposure["margin_exposure"]),
+                        float(exposure["unrealized_net_estimate"]),
+                    ),
+                )
+                connection.commit()
+
+
+def read_shadow_status(config: dict) -> dict:
+    result = {}
+    for strategy, path in SHADOW_DATABASES.items():
+        if not path.exists():
+            result[strategy] = None
+            continue
+        account_config = {
+            **config,
+            "paper_trading": True,
+            "live_trading_enabled": False,
+            "starting_active_capital": 8.0,
+            "saved_profits": 0.0,
+        }
+        book = _PortfolioBook(path, strategy, account_config)
+        history = TradeHistory(path)
+        risk = RiskManager(account_config, path)
+        positions = book.positions()
+        stats = history.statistics()
+        exposure = book.save_exposure_snapshot(risk)
+        risk_allowed, risk_reason = risk.can_enter()
+        metrics = book.research_metrics()
+        meta = dict(
+            book.connection.execute(
+                "SELECT key,value FROM shadow_metadata"
+            ).fetchall()
+        ) if book.connection.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type='table' AND name='shadow_metadata'"
+        ).fetchone() else {}
+        counts = book.connection.execute(
+            "SELECT COUNT(*),"
+            "SUM(CASE WHEN status='ACCEPTED' THEN 1 ELSE 0 END),"
+            "SUM(CASE WHEN status='REJECTED' THEN 1 ELSE 0 END),"
+            "SUM(CASE WHEN status='DUPLICATE_SUPPRESSED' THEN 1 ELSE 0 END) "
+            "FROM shadow_signal_ledger"
+        ).fetchone() if book.connection.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type='table' AND name='shadow_signal_ledger'"
+        ).fetchone() else (0, 0, 0, 0)
+        result[strategy] = {
+            "strategy": strategy,
+            "exit_mode": EXIT_MODE[strategy],
+            "family": STRATEGY_FAMILY[strategy],
+            "started_at": meta.get("started_at"),
+            "starting_capital": 8.0,
+            "active_capital": risk.active_capital,
+            "saved_profits": risk.saved_profits,
+            "available_margin": max(
+                0.0,
+                float(risk.active_capital) - float(exposure["margin_exposure"]),
+            ),
+            "reserved_margin": float(exposure["margin_exposure"]),
+            "notional_exposure": float(exposure["notional_exposure"]),
+            "position_count": len(positions),
+            "positions": positions,
+            "completed_trades": stats["total_trades"],
+            "win_rate_pct": stats["win_rate"],
+            "net_pnl": stats["net_pnl"],
+            "provisional_trades": stats["unresolved_accounting_trades"],
+            "profit_factor": stats["profit_factor"],
+            "maximum_drawdown_pct": exposure["maximum_drawdown_pct"],
+            "estimated_expenses": stats["estimated_expenses"],
+            "funding_status": (
+                "VERIFIED" if stats["net_pnl_complete"] else "PROVISIONAL"
+            ),
+            "signals_detected": int(counts[0] or 0),
+            "signals_accepted": int(counts[1] or 0),
+            "signals_rejected": int(counts[2] or 0),
+            "duplicate_signals_suppressed": int(counts[3] or 0),
+            "entry_block_reason": risk_reason if not risk_allowed else "",
+            "latest_entry_rejection_reason": metrics["blocked_reason"],
+            "unrealized_pnl": exposure["unrealized_net_estimate"],
+            "recent_trades": history.recent(20),
+        }
+        book.connection.close()
+        history.connection.close()
+        risk.connection.close()
+    return result
 
 
 def read_forward_status(config: dict) -> dict:

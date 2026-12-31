@@ -156,6 +156,16 @@ deployed margin), not a standard risk-adjusted return. Unresolved funding and
 incomplete costs are labeled separately. The experiment is paper-only and
 never submits exchange orders; more trades do not imply better profitability.
 
+### Independent A/B shadow paper portfolios
+
+The forward paper engine also runs `A-SHADOW` and `B-SHADOW`, independent $8
+paper portfolios that reuse the exact Strategy A and B entry and exit
+implementations. They use separate databases, capital, positions, trades,
+risk events, and saved-profit accounting. They do not copy original A/B
+results or use them to escape unresolved-funding restrictions. Enable or
+disable only the local paper experiment with `shadow_paper_enabled`; live
+trading remains disabled.
+
 ### Independent paper research strategies E, F, and G
 
 The paper engine also runs three independent $8-starting-capital portfolios

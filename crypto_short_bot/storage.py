@@ -21,6 +21,9 @@ DATABASE_NAMES = (
     "strategy_e_forward.db",
     "strategy_f_forward.db",
     "strategy_g_forward.db",
+    "high_frequency_paper.db",
+    "strategy_a_shadow.db",
+    "strategy_b_shadow.db",
 )
 
 

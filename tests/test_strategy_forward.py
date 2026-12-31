@@ -7,12 +7,17 @@ import pytest
 from crypto_short_bot.models import Candidate
 from crypto_short_bot.strategy_forward import (
     HIGH_FREQUENCY_STRATEGY,
+    SHADOW_DATABASES,
+    SHADOW_STRATEGIES,
+    STRATEGY_A_SHADOW,
+    STRATEGY_B_SHADOW,
     STRATEGY_A,
     STRATEGY_B,
     STRATEGY_C,
     STRATEGY_D,
     STRATEGIES,
     HighFrequencyPaperExperiment,
+    ShadowForwardPaper,
     StrategyForwardPaper,
     read_high_frequency_status,
 )
@@ -128,6 +133,107 @@ def _close_high_frequency_paper(experiment, original_risk, original_broker):
         account["runtime"].connection.close()
     original_risk.connection.close()
     original_broker.connection.close()
+
+
+def _shadow_paper(tmp_path, monkeypatch):
+    paths = {
+        strategy: tmp_path / f"{strategy.replace(' ', '_').replace('/', '_')}.db"
+        for strategy in SHADOW_STRATEGIES
+    }
+    monkeypatch.setattr(
+        "crypto_short_bot.strategy_forward.SHADOW_DATABASES",
+        paths,
+    )
+    return ShadowForwardPaper(CONFIG, FakeExchange())
+
+
+def test_shadow_portfolios_are_independent_with_eight_dollar_capital(tmp_path, monkeypatch):
+    shadow = _shadow_paper(tmp_path, monkeypatch)
+    candidates = [_candidate(index) for index in range(12)]
+
+    shadow.process_signals({"TOP LOSERS": candidates})
+
+    for strategy in SHADOW_STRATEGIES:
+        account = shadow.accounts[strategy]
+        assert account["risk"].active_capital == pytest.approx(8.0)
+        assert account["risk"].saved_profits == pytest.approx(0.0)
+        assert account["history"].statistics()["total_trades"] == 0
+    assert shadow.accounts[STRATEGY_A_SHADOW]["path"] != (
+        shadow.accounts[STRATEGY_B_SHADOW]["path"]
+    )
+    for account in shadow.accounts.values():
+        account["book"].connection.close()
+        account["history"].connection.close()
+        account["risk"].connection.close()
+        account["runtime"].connection.close()
+
+
+def test_shadow_signal_is_deduplicated_and_recovers_after_restart(tmp_path, monkeypatch):
+    shadow = _shadow_paper(tmp_path, monkeypatch)
+    candidate = _candidate(1, ((1_700_000_000_000, 0.01),))
+
+    shadow.process_signals({"TOP LOSERS": [candidate]})
+    shadow.process_signals({"TOP LOSERS": [candidate]})
+
+    status = shadow.status()
+    for strategy in SHADOW_STRATEGIES:
+        ledger = shadow.accounts[strategy]["book"].connection.execute(
+            "SELECT COUNT(*) FROM shadow_signal_ledger "
+            "WHERE strategy=?",
+            (strategy,),
+        ).fetchone()[0]
+        assert ledger == 1
+        assert status[strategy]["position_count"] == 1
+
+    for account in shadow.accounts.values():
+        account["book"].connection.close()
+        account["history"].connection.close()
+        account["risk"].connection.close()
+        account["runtime"].connection.close()
+
+    restored = _shadow_paper(tmp_path, monkeypatch)
+    assert set(restored.status()) == set(SHADOW_STRATEGIES)
+    for account in restored.accounts.values():
+        account["book"].connection.close()
+        account["history"].connection.close()
+        account["risk"].connection.close()
+        account["runtime"].connection.close()
+
+
+def test_shadow_portfolios_use_exact_a_and_b_exit_modes(tmp_path, monkeypatch):
+    shadow = _shadow_paper(tmp_path, monkeypatch)
+    candidate = _candidate(1)
+    account_a = shadow.accounts[STRATEGY_A_SHADOW]
+    account_b = shadow.accounts[STRATEGY_B_SHADOW]
+
+    position_a = account_a["book"].open_short(
+        candidate,
+        margin=0.64,
+        leverage=5,
+        fee_rate=0.001,
+        slippage_bps=5,
+        emergency_stop_roi_pct=5,
+        take_profit_roi_pct=10,
+        fixed_stop_roi_pct=5,
+    )
+    position_b = account_b["book"].open_short(
+        candidate,
+        margin=0.64,
+        leverage=5,
+        fee_rate=0.001,
+        slippage_bps=5,
+        emergency_stop_roi_pct=5,
+        take_profit_roi_pct=10,
+        fixed_stop_roi_pct=5,
+    )
+
+    assert account_a["book"].exit_mode == "trailing"
+    assert account_b["book"].exit_mode == "fixed"
+    for account in shadow.accounts.values():
+        account["book"].connection.close()
+        account["history"].connection.close()
+        account["risk"].connection.close()
+        account["runtime"].connection.close()
 
 
 def test_high_frequency_experiment_caps_positions_at_fifty_and_splits_virtual_capital(

@@ -12,6 +12,8 @@ from crypto_short_bot.strategy_forward import (
     HIGH_FREQUENCY_STRATEGY,
     STRATEGIES,
     STRATEGY_DATABASES,
+    SHADOW_STRATEGIES,
+    read_shadow_status,
     read_high_frequency_status,
     read_forward_status,
 )
@@ -155,6 +157,93 @@ st.dataframe(
     activity_rows,
     hide_index=True,
     alt="Independent activity and rejection state for strategies A through G",
+)
+
+st.subheader("A/B Shadow Paper Portfolios")
+shadows = read_shadow_status(CONFIG)
+shadow_rows = []
+for strategy in SHADOW_STRATEGIES:
+    status = shadows.get(strategy)
+    if not status:
+        shadow_rows.append({
+            "Portfolio": strategy,
+            "Status": "ERROR",
+            "Starting capital": "$8.0000",
+            "Available capital": "N/A",
+            "Reserved margin": "N/A",
+            "Open positions": 0,
+            "Completed trades": 0,
+            "Realized net P&L": "N/A",
+            "Provisional P&L": "N/A",
+            "Saved profits": "N/A",
+            "Inactivity reason": "Shadow database not initialized",
+        })
+        continue
+    if status["entry_block_reason"]:
+        shadow_status = "BLOCKED BY RISK"
+    elif status["position_count"] > 0:
+        shadow_status = "RUNNING"
+    elif status["latest_entry_rejection_reason"]:
+        shadow_status = "WAITING FOR SIGNAL"
+    else:
+        shadow_status = "RUNNING"
+    shadow_rows.append({
+        "Portfolio": strategy,
+        "Status": shadow_status,
+        "Starting capital": f"${status['starting_capital']:.4f}",
+        "Available capital": f"${status['active_capital']:.4f}",
+        "Reserved margin": f"${status['reserved_margin']:.4f}",
+        "Open positions": status["position_count"],
+        "Completed trades": status["completed_trades"],
+        "Realized net P&L": f"${status['net_pnl']:.4f}",
+        "Provisional P&L": f"${status['provisional_trades']:.0f} trade(s)",
+        "Saved profits": f"${status['saved_profits']:.4f}",
+        "Inactivity reason": (
+            status["entry_block_reason"]
+            or status["latest_entry_rejection_reason"]
+            or "Waiting for frozen strategy conditions"
+        ),
+    })
+
+st.dataframe(
+    shadow_rows,
+    hide_index=True,
+    alt="Independent A-SHADOW and B-SHADOW paper portfolios",
+)
+
+comparison_rows = []
+for original, shadow in (
+    ("A: TOP LOSERS + TRAILING", "A-SHADOW: TOP LOSERS + TRAILING"),
+    ("B: TOP LOSERS + FIXED TP/SL", "B-SHADOW: TOP LOSERS + FIXED TP/SL"),
+):
+    original_status = forward.get(original)
+    shadow_status = shadows.get(shadow)
+    comparison_rows.append({
+        "Comparison": f"{original} vs {shadow}",
+        "Original status": (
+            "BLOCKED BY UNRESOLVED FUNDING"
+            if original_status and original_status["entry_block_reason"]
+            else "RUNNING"
+        ),
+        "Original completed trades": (
+            original_status["completed_trades"] if original_status else 0
+        ),
+        "Shadow status": (
+            "RUNNING"
+            if shadow_status
+            and not shadow_status["entry_block_reason"]
+            else "BLOCKED"
+        ),
+        "Shadow completed trades": (
+            shadow_status["completed_trades"] if shadow_status else 0
+        ),
+        "Period note": "Separate forward periods; do not compare old history to shadow history",
+    })
+
+st.dataframe(
+    comparison_rows,
+    hide_index=True,
+    alt="Original A and B portfolios compared with independent shadow portfolios",
 )
 
 
