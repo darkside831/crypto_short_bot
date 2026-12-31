@@ -1909,19 +1909,8 @@ class HighFrequencyPaperExperiment(StrategyForwardPaper):
 
     def _original_exposure(self) -> dict:
         with self.original_risk.lock:
-            capital = self.original_risk.connection.execute(
-                "SELECT active_capital,saved_profits FROM capital_state WHERE id=1"
-            ).fetchone()
-        active_capital = (
-            float(capital[0])
-            if capital
-            else float(self.original_risk.active_capital)
-        )
-        saved_profits = (
-            float(capital[1])
-            if capital
-            else float(self.original_risk.saved_profits)
-        )
+            active_capital = float(self.original_risk.active_capital)
+            saved_profits = float(self.original_risk.saved_profits)
         position = self.original_broker.get_position()
         margin = 0.0
         notional = 0.0
@@ -2508,20 +2497,8 @@ def read_high_frequency_status(
         original_margin = None
         if original_risk is not None:
             with original_risk.lock:
-                original_capital = original_risk.connection.execute(
-                    "SELECT active_capital,saved_profits FROM capital_state "
-                    "WHERE id=1"
-                ).fetchone()
-            active_capital = (
-                float(original_capital[0])
-                if original_capital
-                else float(original_risk.active_capital)
-            )
-            saved_profits = (
-                float(original_capital[1])
-                if original_capital
-                else float(original_risk.saved_profits)
-            )
+                active_capital = float(original_risk.active_capital)
+                saved_profits = float(original_risk.saved_profits)
             original_position = (
                 original_broker.get_position() if original_broker is not None else None
             )

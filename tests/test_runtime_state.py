@@ -19,6 +19,25 @@ def test_runtime_controls(tmp_path):
     assert status["market_status"] == "neutral"
 
 
+def test_execution_error_logging_never_raises_when_database_is_locked(tmp_path):
+    import sqlite3
+
+    database = tmp_path / "locked-runtime.db"
+    runtime = RuntimeState(database)
+    locker = sqlite3.connect(database)
+    locker.execute("BEGIN IMMEDIATE")
+    try:
+        runtime.log_execution_error("locked database sample")
+        runtime.set_status("running")
+        runtime.update_status("running", "paper", "locked sample")
+        runtime.set_market_state("CONNECTED")
+        runtime.update_scan([])
+    finally:
+        locker.rollback()
+        locker.close()
+        runtime.connection.close()
+
+
 def test_recent_execution_errors_are_bounded(tmp_path):
     runtime = RuntimeState(tmp_path / "runtime-errors.db")
     for index in range(25):

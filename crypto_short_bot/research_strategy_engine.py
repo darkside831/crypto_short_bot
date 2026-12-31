@@ -223,8 +223,11 @@ class ResearchStrategySuite:
         if not self.data_path.exists():
             return []
         connection = sqlite3.connect(
-            f"{self.data_path.resolve().as_uri()}?mode=ro", uri=True
+            f"{self.data_path.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=30,
         )
+        connection.execute("PRAGMA busy_timeout=30000")
         try:
             return [
                 [int(row[0]), *[float(value) for value in row[1:]]]
