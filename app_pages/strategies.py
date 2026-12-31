@@ -1,5 +1,7 @@
 import streamlit as st
 from datetime import datetime, timezone
+import pandas as pd
+import plotly.graph_objects as go
 
 from app_support import BROKER, CONFIG, RISK, RUNTIME
 from crypto_short_bot.history import TradeHistory
@@ -23,6 +25,13 @@ from crypto_short_bot.research_strategies import (
     STRATEGY_F,
     STRATEGY_G,
 )
+from crypto_short_bot.dashboard_data import (
+    forward_portfolio_trade_data,
+    portfolio_signal_counts,
+    realized_pnl_curve,
+    rejection_reasons,
+)
+from crypto_short_bot.storage import data_path
 
 
 st.caption("Forward-paper portfolios are actual simulated trades; historical research is separate.")
@@ -158,6 +167,372 @@ st.dataframe(
     hide_index=True,
     alt="Independent activity and rejection state for strategies A through G",
 )
+
+st.subheader("Strategy performance")
+performance_rows = []
+for strategy in STRATEGIES:
+    status = forward.get(strategy)
+    if status:
+        performance_rows.append({
+            "Portfolio": strategy,
+            "Net P&L": float(status["net_pnl"]),
+            "Profit factor": (
+                float(status["profit_factor"])
+                if status["profit_factor"] is not None
+                else None
+            ),
+            "Maximum drawdown": float(status["maximum_drawdown_pct"]),
+            "Completed trades": int(status["completed_trades"]),
+            "View": "Forward paper",
+        })
+for strategy, label in research_labels.items():
+    status = research_status[strategy]
+    performance_rows.append({
+        "Portfolio": label,
+        "Net P&L": float(status.get("net_pnl_known_costs", 0.0)),
+        "Profit factor": (
+            float(status["profit_factor"])
+            if status.get("profit_factor") is not None
+            else None
+        ),
+        "Maximum drawdown": float(status.get("maximum_drawdown_pct", 0.0)),
+        "Completed trades": int(status.get("completed_trades", 0)),
+        "View": "Forward research",
+    })
+
+shadows = read_shadow_status(CONFIG)
+for strategy in SHADOW_STRATEGIES:
+    status = shadows.get(strategy)
+    if status:
+        performance_rows.append({
+            "Portfolio": strategy,
+            "Net P&L": float(status["net_pnl"]),
+            "Profit factor": (
+                float(status["profit_factor"])
+                if status["profit_factor"] is not None
+                else None
+            ),
+            "Maximum drawdown": float(status["maximum_drawdown_pct"]),
+            "Completed trades": int(status["completed_trades"]),
+            "View": "Forward shadow",
+        })
+experiment = read_high_frequency_status(
+    CONFIG,
+    original_risk=RISK,
+    original_broker=BROKER,
+)
+if experiment:
+    performance_rows.append({
+        "Portfolio": "HIGH-FREQUENCY PAPER EXPERIMENT",
+        "Net P&L": float(experiment["net_realized_pnl"]),
+        "Profit factor": (
+            float(experiment["profit_factor"])
+            if experiment["profit_factor"] is not None
+            else None
+        ),
+        "Maximum drawdown": float(experiment["maximum_drawdown_pct"]),
+        "Completed trades": int(experiment["completed_trades"]),
+        "View": "Forward shadow",
+    })
+
+performance_frame = pd.DataFrame(performance_rows)
+if not performance_frame.empty:
+    left, right = st.columns(2)
+    with left:
+        net_fig = go.Figure(go.Bar(
+            x=performance_frame["Net P&L"],
+            y=performance_frame["Portfolio"],
+            orientation="h",
+            marker_color=[
+                "#16A34A" if value >= 0 else "#DC2626"
+                for value in performance_frame["Net P&L"]
+            ],
+            customdata=performance_frame["View"],
+            hovertemplate="%{y}<br>%{customdata}<br>Net P&L: $%{x:.6f}<extra></extra>",
+        ))
+        net_fig.update_layout(
+            template="plotly_white",
+            height=420,
+            margin={"l": 20, "r": 20, "t": 20, "b": 20},
+            xaxis_title="USDT",
+            yaxis={"categoryorder": "total ascending"},
+        )
+        st.plotly_chart(
+            net_fig,
+            width="stretch",
+            config={"displayModeBar": False, "responsive": True},
+        )
+    with right:
+        drawdown_fig = go.Figure(go.Bar(
+            x=performance_frame["Portfolio"],
+            y=performance_frame["Maximum drawdown"],
+            marker_color="#F59E0B",
+            hovertemplate="%{x}<br>Max drawdown: %{y:.2f}%<extra></extra>",
+        ))
+        drawdown_fig.update_layout(
+            template="plotly_white",
+            height=420,
+            margin={"l": 20, "r": 20, "t": 20, "b": 80},
+            xaxis={"tickangle": -35},
+            yaxis_title="Drawdown %",
+        )
+        st.plotly_chart(
+            drawdown_fig,
+            width="stretch",
+            config={"displayModeBar": False, "responsive": True},
+        )
+
+st.subheader("Equity and realized-P&L curves")
+curve_paths = {}
+for strategy, path in STRATEGY_DATABASES.items():
+    curve_paths[strategy] = path
+for strategy, path in SHADOW_DATABASES.items():
+    curve_paths[strategy] = path
+curve_paths["HIGH-FREQUENCY PAPER EXPERIMENT"] = data_path("high_frequency_paper.db")
+selected_curves = st.multiselect(
+    "Portfolios",
+    list(curve_paths),
+    default=list(curve_paths)[:3],
+)
+curve_range = st.segmented_control(
+    "History",
+    ["30d", "90d", "All"],
+    default="All",
+    key="strategy_equity_range",
+)
+equity_fig = go.Figure()
+for selected in selected_curves:
+    curve = realized_pnl_curve(curve_paths[selected])
+    curve = curve.dropna(subset=["closed_at"])
+    if curve.empty:
+        continue
+    if curve_range != "All":
+        latest = curve["closed_at"].max()
+        days = int(curve_range.replace("d", ""))
+        curve = curve[curve["closed_at"] >= latest - pd.Timedelta(days=days)]
+    equity_fig.add_trace(go.Scatter(
+        x=curve["closed_at"],
+        y=curve["cumulative_pnl"],
+        mode="lines+markers",
+        name=selected,
+        hovertemplate="%{x|%Y-%m-%d %H:%M UTC}<br>Cumulative P&L: $%{y:.6f}<extra></extra>",
+    ))
+equity_fig.update_layout(
+    template="plotly_white",
+    height=420,
+    margin={"l": 20, "r": 20, "t": 20, "b": 20},
+    yaxis_title="Cumulative realized P&L (USDT)",
+    xaxis_title="UTC",
+    hovermode="x unified",
+)
+st.plotly_chart(
+    equity_fig,
+    width="stretch",
+    config={"displayModeBar": True, "responsive": True},
+)
+
+st.subheader("Signal acceptance")
+signal_rows = []
+for strategy, path in STRATEGY_DATABASES.items():
+    counts = portfolio_signal_counts(path)
+    signal_rows.append({"Portfolio": strategy, **counts})
+for strategy, path in SHADOW_DATABASES.items():
+    counts = portfolio_signal_counts(path)
+    signal_rows.append({"Portfolio": strategy, **counts})
+signal_rows.append({
+    "Portfolio": "HIGH-FREQUENCY PAPER EXPERIMENT",
+    **portfolio_signal_counts(
+        data_path("high_frequency_paper.db"),
+    ),
+})
+for strategy, label in research_labels.items():
+    status = research_status[strategy]
+    signal_rows.append({
+        "Portfolio": label,
+        "detected": int(status.get("signals_detected", status.get("signal_observations", 0))),
+        "qualified": int(status.get("signals_qualified", 0)),
+        "accepted": int(status.get("signals_accepted", 0)),
+        "rejected": int(status.get("signals_rejected", 0)),
+    })
+signal_frame = pd.DataFrame(signal_rows)
+selected_signal_portfolio = st.selectbox(
+    "Signal portfolio",
+    signal_frame["Portfolio"].tolist(),
+    key="strategy_signal_portfolio",
+)
+selected_signal = signal_frame[
+    signal_frame["Portfolio"] == selected_signal_portfolio
+].iloc[0]
+acceptance = (
+    100.0 * float(selected_signal["accepted"])
+    / float(selected_signal["detected"])
+    if float(selected_signal["detected"]) > 0
+    else 0.0
+)
+signal_fig = go.Figure(go.Bar(
+    x=["Evaluated", "Qualified", "Accepted", "Rejected"],
+    y=[
+        selected_signal["detected"],
+        selected_signal["qualified"],
+        selected_signal["accepted"],
+        selected_signal["rejected"],
+    ],
+    marker_color=["#94A3B8", "#2563EB", "#16A34A", "#DC2626"],
+    hovertemplate="%{x}: %{y}<extra></extra>",
+))
+signal_fig.update_layout(
+    template="plotly_white",
+    height=300,
+    margin={"l": 20, "r": 20, "t": 20, "b": 20},
+)
+st.plotly_chart(
+    signal_fig,
+    width="stretch",
+    config={"displayModeBar": False, "responsive": True},
+)
+st.caption(
+    f"{selected_signal_portfolio}: "
+    f"{int(selected_signal['accepted'])} accepted from "
+    f"{int(selected_signal['detected'])} evaluated observations "
+    f"({acceptance:.1f}% accepted)."
+)
+
+st.subheader("Rejection reasons")
+rejection_frame_parts = []
+for strategy, path in STRATEGY_DATABASES.items():
+    part = rejection_reasons(path, "forward_observations")
+    if not part.empty:
+        part["Portfolio"] = strategy
+        rejection_frame_parts.append(part)
+for strategy, path in SHADOW_DATABASES.items():
+    part = rejection_reasons(path, "forward_observations")
+    if not part.empty:
+        part["Portfolio"] = strategy
+        rejection_frame_parts.append(part)
+for strategy, label in research_labels.items():
+    status = research_status[strategy]
+    latest = status.get("latest_signal") or {}
+    if latest.get("reasons"):
+        part = pd.DataFrame({
+            "reason": [str(reason) for reason in latest["reasons"]],
+            "count": [1] * len(latest["reasons"]),
+        })
+        part["Portfolio"] = label
+        rejection_frame_parts.append(part)
+rejection_frame = (
+    pd.concat(rejection_frame_parts, ignore_index=True)
+    if rejection_frame_parts
+    else pd.DataFrame(columns=["reason", "count", "Portfolio"])
+)
+if rejection_frame.empty:
+    st.info("No recorded rejection reasons are available.")
+else:
+    rejection_portfolio = st.selectbox(
+        "Rejection portfolio",
+        sorted(rejection_frame["Portfolio"].unique()),
+        key="strategy_rejection_portfolio",
+    )
+    selected_rejections = rejection_frame[
+        rejection_frame["Portfolio"] == rejection_portfolio
+    ].sort_values("count", ascending=False).head(12)
+    rejection_fig = go.Figure(go.Bar(
+        x=selected_rejections["count"],
+        y=selected_rejections["reason"],
+        orientation="h",
+        marker_color="#DC2626",
+        hovertemplate="%{y}: %{x}<extra></extra>",
+    ))
+    rejection_fig.update_layout(
+        template="plotly_white",
+        height=max(260, 28 * len(selected_rejections)),
+        margin={"l": 20, "r": 20, "t": 20, "b": 20},
+        yaxis={"categoryorder": "total ascending"},
+    )
+    st.plotly_chart(
+        rejection_fig,
+        width="stretch",
+        config={"displayModeBar": False, "responsive": True},
+    )
+
+st.subheader("Win/loss distribution")
+win_loss_rows = []
+for strategy in STRATEGIES:
+    status = forward.get(strategy)
+    if status:
+        db_path = STRATEGY_DATABASES[strategy]
+        history = TradeHistory(db_path)
+        history_stats = history.statistics()
+        history.connection.close()
+        win_loss_rows.append({
+            "Portfolio": strategy,
+            "Wins": int(history_stats["winning_trades"]),
+            "Losses": int(history_stats["losing_trades"]),
+        })
+for strategy, label in research_labels.items():
+    status = research_status[strategy]
+    win_loss_rows.append({
+        "Portfolio": label,
+        "Wins": int(status.get("wins", 0)),
+        "Losses": int(status.get("losses", 0)),
+    })
+for strategy in SHADOW_STRATEGIES:
+    status = shadows.get(strategy)
+    if status:
+        path = SHADOW_DATABASES[strategy]
+        history = TradeHistory(path)
+        stats = history.statistics()
+        history.connection.close()
+        win_loss_rows.append({
+            "Portfolio": strategy,
+            "Wins": int(stats["winning_trades"]),
+            "Losses": int(stats["losing_trades"]),
+        })
+if experiment:
+    experiment_trades = forward_portfolio_trade_data(
+        data_path("high_frequency_paper.db")
+    )
+    experiment_wins = 0
+    experiment_losses = 0
+    if not experiment_trades.empty and "net_pnl" in experiment_trades:
+        known = experiment_trades["net_pnl"].dropna()
+        experiment_wins = int((known > 0).sum())
+        experiment_losses = int((known < 0).sum())
+    win_loss_rows.append({
+        "Portfolio": "HIGH-FREQUENCY PAPER EXPERIMENT",
+        "Wins": experiment_wins,
+        "Losses": experiment_losses,
+    })
+win_loss_frame = pd.DataFrame(win_loss_rows)
+if "Losses" not in win_loss_frame:
+    win_loss_frame["Losses"] = 0
+if not win_loss_frame.empty:
+    win_loss_fig = go.Figure()
+    win_loss_fig.add_trace(go.Bar(
+        x=win_loss_frame["Portfolio"],
+        y=win_loss_frame["Wins"],
+        name="Winning trades",
+        marker_color="#16A34A",
+    ))
+    win_loss_fig.add_trace(go.Bar(
+        x=win_loss_frame["Portfolio"],
+        y=win_loss_frame["Losses"],
+        name="Losing trades",
+        marker_color="#DC2626",
+    ))
+    win_loss_fig.update_layout(
+        template="plotly_white",
+        barmode="group",
+        height=360,
+        margin={"l": 20, "r": 20, "t": 20, "b": 80},
+        xaxis={"tickangle": -35},
+        yaxis_title="Completed trades",
+        legend={"orientation": "h"},
+    )
+    st.plotly_chart(
+        win_loss_fig,
+        width="stretch",
+        config={"displayModeBar": False, "responsive": True},
+    )
 
 st.subheader("A/B Shadow Paper Portfolios")
 shadows = read_shadow_status(CONFIG)

@@ -2,10 +2,22 @@ import json
 
 import pandas as pd
 import streamlit as st
+import plotly.graph_objects as go
 
 from app_support import BROKER, CONFIG, HISTORY, RISK
 from crypto_short_bot.accounting import reconcile_paper_account
 from crypto_short_bot.funding_status import funding_status_display
+from crypto_short_bot.dashboard_data import (
+    available_candles,
+    candle_data,
+    forward_portfolio_trade_data,
+)
+from crypto_short_bot.storage import data_path
+from crypto_short_bot.strategy_forward import (
+    SHADOW_DATABASES,
+    SHADOW_STRATEGIES,
+    STRATEGY_DATABASES,
+)
 
 
 positions_tab, accounting_tab = st.tabs(
@@ -51,6 +63,172 @@ with positions_tab:
         )
     else:
         st.info("No active paper position.")
+
+    st.markdown("**Trade chart**")
+    portfolio_paths = {
+        "Original paper account": data_path("crypto_short_bot.db"),
+        **{
+            name: path
+            for name, path in STRATEGY_DATABASES.items()
+        },
+        **{
+            name: path
+            for name, path in SHADOW_DATABASES.items()
+        },
+        "HIGH-FREQUENCY PAPER EXPERIMENT": data_path("high_frequency_paper.db"),
+    }
+    portfolio_name = st.selectbox(
+        "Portfolio",
+        list(portfolio_paths),
+        key="trading_chart_portfolio",
+    )
+    trade_data = forward_portfolio_trade_data(portfolio_paths[portfolio_name])
+    if trade_data.empty:
+        st.info("No completed forward-paper trades are stored for this portfolio.")
+    else:
+        symbols = sorted(
+            str(value)
+            for value in trade_data.get("symbol", pd.Series(dtype=str)).dropna().unique()
+        )
+        selected_symbol = st.selectbox(
+            "Symbol",
+            symbols,
+            key="trading_chart_symbol",
+        )
+        range_option = st.segmented_control(
+            "Time range",
+            ["7d", "30d", "90d", "All"],
+            default="30d",
+            key="trading_chart_range",
+        )
+        symbol_trades = trade_data[
+            trade_data["symbol"].astype(str) == selected_symbol
+        ].copy()
+        timeframe = "15m"
+        candles = candle_data(
+            data_path("crypto_short_bot.db"),
+            selected_symbol,
+            timeframe,
+        )
+        if not candles.empty:
+            latest = candles["timestamp"].max()
+            if range_option != "All":
+                days = int(range_option.replace("d", ""))
+                candles = candles[
+                    candles["timestamp"] >= latest - pd.Timedelta(days=days)
+                ]
+            fig = go.Figure()
+            fig.add_trace(go.Candlestick(
+                x=candles["timestamp"],
+                open=candles["open"],
+                high=candles["high"],
+                low=candles["low"],
+                close=candles["close"],
+                name="Market price",
+                increasing_line_color="#16A34A",
+                decreasing_line_color="#DC2626",
+            ))
+            if "entry_at" in symbol_trades:
+                entries = symbol_trades.dropna(subset=["entry_at"])
+                fig.add_trace(go.Scatter(
+                    x=entries["entry_at"],
+                    y=entries["entry"],
+                    mode="markers",
+                    name="Entry",
+                    marker={"symbol": "triangle-down", "size": 12, "color": "#2563EB"},
+                    hovertemplate="%{x|%Y-%m-%d %H:%M UTC}<br>Entry: $%{y:.6g}<extra></extra>",
+                ))
+            if "closed_at" in symbol_trades and "exit" in symbol_trades:
+                exits = symbol_trades.dropna(subset=["closed_at", "exit"])
+                fig.add_trace(go.Scatter(
+                    x=exits["closed_at"],
+                    y=exits["exit"],
+                    mode="markers",
+                    name="Exit",
+                    marker={"symbol": "triangle-up", "size": 12, "color": "#7C3AED"},
+                    hovertemplate="%{x|%Y-%m-%d %H:%M UTC}<br>Exit: $%{y:.6g}<extra></extra>",
+                ))
+            if "stop_trigger_price" in symbol_trades:
+                stops = symbol_trades[
+                    symbol_trades["stop_trigger_price"].notna()
+                ]
+                for _, trade in stops.iterrows():
+                    fig.add_hline(
+                        y=float(trade["stop_trigger_price"]),
+                        line_width=1,
+                        line_dash="dot",
+                        line_color="#DC2626",
+                        annotation_text="Stop",
+                        annotation_position="top right",
+                    )
+            fig.update_layout(
+                template="plotly_white",
+                height=460,
+                margin={"l": 20, "r": 20, "t": 20, "b": 20},
+                xaxis_rangeslider_visible=False,
+                yaxis_title="Price (USDT)",
+                xaxis_title="UTC",
+                hovermode="x unified",
+            )
+            st.plotly_chart(
+                fig,
+                width="stretch",
+                config={"displayModeBar": True, "responsive": True},
+            )
+        else:
+            st.info(
+                f"No genuine saved 15-minute candles are available for {selected_symbol}. "
+                "The chart is intentionally empty."
+            )
+
+        cost_rows = []
+        for _, trade in symbol_trades.iterrows():
+            cost_rows.append({
+                "Entry fee": float(trade["estimated_entry_fee"] or 0)
+                if trade.get("estimated_entry_fee") is not None else None,
+                "Exit fee": float(trade["estimated_exit_fee"] or 0)
+                if trade.get("estimated_exit_fee") is not None else None,
+                "Slippage": float(trade["estimated_slippage"] or 0)
+                if trade.get("estimated_slippage") is not None else None,
+                "Funding": float(trade["estimated_funding"])
+                if trade.get("estimated_funding") is not None else None,
+            })
+        cost_frame = pd.DataFrame(cost_rows)
+        if not cost_frame.empty:
+            known = cost_frame.sum(numeric_only=True, min_count=1)
+            cost_fig = go.Figure(go.Bar(
+                x=["Entry fee", "Exit fee", "Slippage", "Funding"],
+                y=[
+                    known.get("Entry fee"),
+                    known.get("Exit fee"),
+                    known.get("Slippage"),
+                    known.get("Funding"),
+                ],
+                marker_color=["#2563EB", "#2563EB", "#F59E0B", "#7C3AED"],
+                hovertemplate="%{x}: $%{y:.6f}<extra></extra>",
+            ))
+            cost_fig.update_layout(
+                template="plotly_white",
+                height=260,
+                margin={"l": 20, "r": 20, "t": 20, "b": 20},
+                yaxis_title="USDT",
+            )
+            st.plotly_chart(
+                cost_fig,
+                width="stretch",
+                config={"displayModeBar": False, "responsive": True},
+            )
+        provisional_count = int(
+            (symbol_trades.get("accounting_status", pd.Series(dtype=str))
+             .fillna("")
+             .astype(str)
+             .str.startswith("PROVISIONAL")).sum()
+        ) if "accounting_status" in symbol_trades else 0
+        if provisional_count:
+            st.warning(
+                f"{provisional_count} selected trade(s) remain provisional "
+                "because funding or final net P&L is unresolved."
+            )
 
     st.markdown("**Completed trades**")
     trades = HISTORY.recent(100)

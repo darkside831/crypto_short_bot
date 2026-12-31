@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Iterable
+
+import pandas as pd
+
+
+def _read_only_database(path: str | Path) -> sqlite3.Connection | None:
+    resolved = Path(path)
+    if not resolved.is_file():
+        return None
+    connection = sqlite3.connect(
+        f"{resolved.resolve().as_uri()}?mode=ro",
+        uri=True,
+        timeout=30,
+    )
+    connection.execute("PRAGMA busy_timeout=30000")
+    connection.execute("PRAGMA query_only=ON")
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone()
+    if not exists:
+        return set()
+    return {
+        str(row["name"])
+        for row in connection.execute(f"PRAGMA table_info({table})")
+    }
+
+
+def realized_pnl_curve(
+    path: str | Path,
+    *,
+    starting_value: float = 0.0,
+) -> pd.DataFrame:
+    connection = _read_only_database(path)
+    if connection is None:
+        return pd.DataFrame(columns=["closed_at", "realized_pnl", "cumulative_pnl"])
+    try:
+        columns = table_columns(connection, "trades")
+        if "closed_at" not in columns or "net_pnl" not in columns:
+            return pd.DataFrame(columns=["closed_at", "realized_pnl", "cumulative_pnl"])
+        rows = connection.execute(
+            "SELECT closed_at,net_pnl FROM trades "
+            "WHERE net_pnl IS NOT NULL "
+            "ORDER BY closed_at,rowid"
+        ).fetchall()
+    finally:
+        connection.close()
+
+    points = [{"closed_at": None, "realized_pnl": 0.0,
+               "cumulative_pnl": float(starting_value)}]
+    cumulative = float(starting_value)
+    for row in rows:
+        pnl = float(row["net_pnl"])
+        cumulative += pnl
+        points.append({
+            "closed_at": str(row["closed_at"]),
+            "realized_pnl": pnl,
+            "cumulative_pnl": cumulative,
+        })
+    frame = pd.DataFrame(points)
+    if frame["closed_at"].notna().any():
+        frame["closed_at"] = pd.to_datetime(frame["closed_at"], utc=True, errors="coerce")
+    return frame
+
+
+def forward_portfolio_trade_data(path: str | Path) -> pd.DataFrame:
+    connection = _read_only_database(path)
+    if connection is None:
+        return pd.DataFrame()
+    try:
+        columns = table_columns(connection, "trades")
+        if not {"closed_at", "symbol", "net_pnl"} <= columns:
+            return pd.DataFrame()
+        available = [
+            name for name in (
+                "closed_at", "symbol", "net_pnl", "gross_pnl",
+                "estimated_entry_fee", "estimated_exit_fee",
+                "estimated_slippage", "estimated_funding",
+                "estimated_expenses", "known_trading_pnl",
+                "accounting_status", "funding_status", "entry",
+                "exit", "entry_at", "exit_reason", "stop_trigger_price",
+            )
+            if name in columns
+        ]
+        if not available:
+            return pd.DataFrame()
+        rows = connection.execute(
+            f"SELECT {','.join(available)} FROM trades ORDER BY closed_at,rowid"
+        ).fetchall()
+    finally:
+        connection.close()
+    frame = pd.DataFrame([dict(row) for row in rows])
+    if not frame.empty and "closed_at" in frame:
+        frame["closed_at"] = pd.to_datetime(frame["closed_at"], utc=True, errors="coerce")
+    if not frame.empty and "entry_at" in frame:
+        frame["entry_at"] = pd.to_datetime(frame["entry_at"], utc=True, errors="coerce")
+    return frame
+
+
+def candle_data(path: str | Path, symbol: str, timeframe: str = "15m") -> pd.DataFrame:
+    connection = _read_only_database(path)
+    if connection is None:
+        return pd.DataFrame()
+    try:
+        columns = table_columns(connection, "historical_ohlcv")
+        if not columns:
+            return pd.DataFrame()
+        rows = connection.execute(
+            "SELECT timestamp,open,high,low,close,volume "
+            "FROM historical_ohlcv "
+            "WHERE symbol=? AND timeframe=? "
+            "ORDER BY timestamp",
+            (symbol, timeframe),
+        ).fetchall()
+    finally:
+        connection.close()
+    frame = pd.DataFrame(
+        [dict(row) for row in rows],
+        columns=["timestamp", "open", "high", "low", "close", "volume"],
+    )
+    if not frame.empty:
+        frame["timestamp"] = pd.to_datetime(frame["timestamp"], unit="ms", utc=True)
+    return frame
+
+
+def available_candles(path: str | Path, timeframe: str = "15m") -> list[str]:
+    connection = _read_only_database(path)
+    if connection is None:
+        return []
+    try:
+        columns = table_columns(connection, "historical_ohlcv")
+        if not columns:
+            return []
+        rows = connection.execute(
+            "SELECT DISTINCT symbol FROM historical_ohlcv "
+            "WHERE timeframe=? ORDER BY symbol",
+            (timeframe,),
+        ).fetchall()
+    finally:
+        connection.close()
+    return [str(row["symbol"]) for row in rows]
+
+
+def rejection_reasons(path: str | Path, table: str) -> pd.DataFrame:
+    connection = _read_only_database(path)
+    if connection is None:
+        return pd.DataFrame(columns=["reason", "count"])
+    try:
+        if table == "forward_observations":
+            columns = table_columns(connection, table)
+            if "reasons" not in columns:
+                return pd.DataFrame(columns=["reason", "count"])
+            rows = connection.execute(
+                f"SELECT reasons FROM {table} "
+                "WHERE qualified=0 AND reasons IS NOT NULL"
+            ).fetchall()
+        elif table == "strategy_signals":
+            columns = table_columns(connection, table)
+            if "reasons_json" not in columns:
+                return pd.DataFrame(columns=["reason", "count"])
+            rows = connection.execute(
+                f"SELECT reasons_json AS reasons FROM {table} "
+                "WHERE qualified=0"
+            ).fetchall()
+        else:
+            return pd.DataFrame(columns=["reason", "count"])
+    finally:
+        connection.close()
+
+    reasons: list[str] = []
+    for row in rows:
+        raw = str(row["reasons"] or "")
+        try:
+            values = json.loads(raw)
+        except json.JSONDecodeError:
+            values = [raw] if raw else []
+        if isinstance(values, list):
+            reasons.extend(str(value) for value in values if str(value).strip())
+        elif raw:
+            reasons.append(raw)
+    if not reasons:
+        return pd.DataFrame(columns=["reason", "count"])
+    frame = pd.DataFrame({"reason": reasons})
+    return frame.groupby("reason", as_index=False).size().rename(columns={"size": "count"}).sort_values("count", ascending=False)
+
+
+def portfolio_signal_counts(path: str | Path, *, research: bool = False) -> dict[str, int]:
+    connection = _read_only_database(path)
+    if connection is None:
+        return {"detected": 0, "qualified": 0, "accepted": 0, "rejected": 0}
+    try:
+        if research:
+            columns = table_columns(connection, "strategy_signals")
+            if not columns:
+                counts = (0, 0, 0)
+            else:
+                detected = connection.execute(
+                    "SELECT COUNT(*) FROM strategy_signals"
+                ).fetchone()[0]
+                qualified = connection.execute(
+                    "SELECT COALESCE(SUM(qualified),0) FROM strategy_signals"
+                ).fetchone()[0]
+                accepted = connection.execute(
+                    "SELECT COUNT(*) FROM strategy_signals "
+                    "WHERE disposition='OPENED_PAPER'"
+                ).fetchone()[0]
+                counts = (detected, qualified, accepted)
+        else:
+            columns = table_columns(connection, "forward_observations")
+            if not columns:
+                counts = (0, 0, 0)
+            else:
+                detected = connection.execute(
+                    "SELECT COUNT(*) FROM forward_observations"
+                ).fetchone()[0]
+                qualified = connection.execute(
+                    "SELECT COALESCE(SUM(qualified),0) FROM forward_observations"
+                ).fetchone()[0]
+                accepted_columns = table_columns(connection, "forward_scan_decisions")
+                accepted = (
+                    connection.execute(
+                        "SELECT COALESCE(SUM(entries_approved),0) "
+                        "FROM forward_scan_decisions"
+                    ).fetchone()[0]
+                    if "entries_approved" in accepted_columns
+                    else 0
+                )
+                counts = (detected, qualified, accepted)
+    finally:
+        connection.close()
+    detected, qualified, accepted = counts
+    rejected = max(0, int(detected) - int(accepted))
+    return {
+        "detected": int(detected),
+        "qualified": int(qualified),
+        "accepted": int(accepted),
+        "rejected": rejected,
+    }

@@ -1,5 +1,7 @@
 import os
 import sqlite3
+import pandas as pd
+import plotly.graph_objects as go
 
 import streamlit as st
 
@@ -218,6 +220,46 @@ def research_view():
         )
     else:
         st.info("Waiting for the first genuine BingX research snapshot.")
+
+    if latest:
+        research_frame = pd.DataFrame([
+            {
+                "observed_at": item.get("observed_at"),
+                "symbol": item.get("symbol"),
+                "relative_volume": (
+                    (item.get("timeframes") or {}).get("5m", {}).get("rvol")
+                ),
+                "spread_bps": (
+                    (item.get("order_book") or {}).get("spread_bps")
+                ),
+            }
+            for item in latest
+        ])
+        if "observed_at" in research_frame:
+            research_frame["observed_at"] = pd.to_datetime(
+                research_frame["observed_at"],
+                utc=True,
+                errors="coerce",
+            )
+        if research_frame["relative_volume"].notna().any():
+            research_chart = go.Figure(go.Bar(
+                x=research_frame["symbol"],
+                y=research_frame["relative_volume"],
+                marker_color="#2563EB",
+                hovertemplate="%{x}<br>5m relative volume: %{y:.2f}x<extra></extra>",
+            ))
+            research_chart.update_layout(
+                template="plotly_white",
+                height=320,
+                margin={"l": 20, "r": 20, "t": 20, "b": 80},
+                xaxis={"tickangle": -35},
+                yaxis_title="Relative volume",
+            )
+            st.plotly_chart(
+                research_chart,
+                width="stretch",
+                config={"displayModeBar": False, "responsive": True},
+            )
 
     completeness = report.get("outcome_completeness") or []
     if completeness:

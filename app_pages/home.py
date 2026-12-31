@@ -1,4 +1,6 @@
 import streamlit as st
+import pandas as pd
+import plotly.graph_objects as go
 
 from app_support import BROKER, CONFIG, HISTORY, RISK, RUNTIME
 from crypto_short_bot.engine_process import engine_pid, engine_status, start_paper_engine
@@ -7,6 +9,7 @@ from crypto_short_bot.storage import (
     REMOTE_DASHBOARD,
     remote_snapshot_manifest,
 )
+from crypto_short_bot.dashboard_data import realized_pnl_curve
 
 
 st.caption("A simple overview of the paper trading system.")
@@ -85,6 +88,53 @@ if not stats["net_pnl_complete"]:
         f"{stats['unresolved_accounting_trades']} closed trade(s) have "
         "provisional P&L because funding is unresolved. The displayed total "
         "includes only finalized net P&L."
+    )
+
+st.subheader("Verified paper performance")
+curve = realized_pnl_curve(
+    HISTORY.path,
+    starting_value=0.0,
+)
+if curve["closed_at"].notna().any():
+    display_curve = curve.dropna(subset=["closed_at"]).copy()
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=display_curve["closed_at"],
+        y=display_curve["cumulative_pnl"],
+        mode="lines+markers",
+        name="Cumulative realized P&L",
+        line={"width": 3, "color": "#2563EB"},
+        marker={"size": 7},
+        hovertemplate="%{x|%Y-%m-%d %H:%M UTC}<br>P&L: $%{y:.6f}<extra></extra>",
+    ))
+    fig.add_hline(
+        y=0,
+        line_width=1,
+        line_dash="dot",
+        line_color="#94A3B8",
+        annotation_text="No realized change",
+        annotation_position="bottom right",
+    )
+    fig.update_layout(
+        template="plotly_dark" if str(
+            getattr(getattr(st, "context", None), "theme", None)
+        ).lower().find("dark") >= 0 else "plotly_white",
+        margin={"l": 20, "r": 20, "t": 20, "b": 20},
+        height=320,
+        legend={"orientation": "h"},
+        hovermode="x unified",
+        yaxis={"title": "USDT"},
+        xaxis={"title": "UTC"},
+    )
+    st.plotly_chart(
+        fig,
+        width="stretch",
+        config={"displayModeBar": False, "responsive": True},
+    )
+else:
+    st.info(
+        "No verified closed-trade P&L history is stored. "
+        "This chart will appear only after finalized paper trades are recorded."
     )
 
 st.markdown("**Engine controls**")
