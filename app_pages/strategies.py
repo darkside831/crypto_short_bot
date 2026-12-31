@@ -150,7 +150,7 @@ st.dataframe(
 st.subheader(HIGH_FREQUENCY_STRATEGY)
 st.caption(
     "Isolated $8 paper account; existing TOP LOSERS trailing logic and risk "
-    "parameters; up to three positions; live trading is disabled."
+    "parameters; up to 50 positions; live trading is disabled."
 )
 experiment = read_high_frequency_status(
     CONFIG,
@@ -196,6 +196,21 @@ else:
         st.metric(
             "Open positions",
             f"{experiment['position_count']} / {experiment['max_positions']}",
+            border=True,
+        )
+        st.metric(
+            "Total allocated margin",
+            f"${experiment['margin_exposure']:.4f}",
+            border=True,
+        )
+        st.metric(
+            "Remaining available margin",
+            f"${experiment['available_margin']:.4f}",
+            border=True,
+        )
+        st.metric(
+            "Total portfolio exposure",
+            f"${experiment['notional_exposure']:.4f}",
             border=True,
         )
         st.metric(

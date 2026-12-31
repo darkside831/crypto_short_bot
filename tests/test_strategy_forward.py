@@ -49,9 +49,19 @@ class FakeExchange:
     def __init__(self):
         self.exchange = self
         self.prices = {}
+        self.market_limits = {}
 
     def market(self, _symbol):
-        return {"taker": 0.001}
+        market = {
+            "taker": 0.001,
+            "contractSize": 1.0,
+            "limits": {"amount": {"min": 0}, "cost": {"min": 0}},
+        }
+        market.update(self.market_limits)
+        return market
+
+    def amount_to_precision(self, _symbol, amount):
+        return float(f"{float(amount):.6f}")
 
     def fetch_ticker(self, symbol):
         return {"last": self.prices.get(symbol, 100.0)}
@@ -101,7 +111,7 @@ def _high_frequency_paper(tmp_path, monkeypatch):
         {
             **CONFIG,
             "high_frequency_starting_capital": 8.0,
-            "high_frequency_max_positions": 3,
+            "high_frequency_max_positions": 50,
         },
         FakeExchange(),
         original_risk=original_risk,
@@ -120,7 +130,7 @@ def _close_high_frequency_paper(experiment, original_risk, original_broker):
     original_broker.connection.close()
 
 
-def test_high_frequency_experiment_caps_positions_and_splits_virtual_capital(
+def test_high_frequency_experiment_caps_positions_at_fifty_and_splits_virtual_capital(
     tmp_path, monkeypatch
 ):
     experiment, original_risk, original_broker, _ = _high_frequency_paper(
@@ -128,21 +138,131 @@ def test_high_frequency_experiment_caps_positions_and_splits_virtual_capital(
     )
     candidates = [
         _candidate(index, ((1_700_000_000_000 + index, 0.01),))
-        for index in range(4)
+        for index in range(55)
     ]
 
     experiment.process_signals({"TOP LOSERS": candidates})
 
     account = experiment.accounts[HIGH_FREQUENCY_STRATEGY]
     positions = account["book"].positions()
-    assert len(positions) == 3
+    assert len(positions) == 50
     assert sum(position["margin"] for position in positions) <= 8.0 * 0.80
-    assert all(position["margin"] == pytest.approx(8.0 * 0.80 / 3) for position in positions)
-    assert len({position["symbol"] for position in positions}) == 3
+    assert all(position["margin"] == pytest.approx(8.0 * 0.80 / 50) for position in positions)
+    assert len({position["symbol"] for position in positions}) == 50
     assert account["risk"].active_capital == pytest.approx(8.0)
     assert original_risk.active_capital == pytest.approx(8.0)
     assert account["path"] != original_risk.path
-    assert experiment.status()[HIGH_FREQUENCY_STRATEGY]["position_count"] == 3
+    status = experiment.status()[HIGH_FREQUENCY_STRATEGY]
+    assert status["position_count"] == 50
+    assert status["margin_exposure"] == pytest.approx(6.4)
+    assert status["notional_exposure"] == pytest.approx(32.0)
+    _close_high_frequency_paper(experiment, original_risk, original_broker)
+
+
+def test_high_frequency_experiment_reports_insufficient_minimum_position_sizes(
+    tmp_path, monkeypatch
+):
+    experiment, original_risk, original_broker, _ = _high_frequency_paper(
+        tmp_path, monkeypatch
+    )
+    experiment.exchange.market_limits = {
+        "limits": {"amount": {"min": 100.0}, "cost": {"min": 100.0}}
+    }
+    candidates = [_candidate(index) for index in range(50)]
+
+    experiment.process_signals({"TOP LOSERS": candidates})
+
+    account = experiment.accounts[HIGH_FREQUENCY_STRATEGY]
+    assert account["book"].positions() == []
+    status = experiment.status()[HIGH_FREQUENCY_STRATEGY]
+    assert status["position_count"] == 0
+    assert "below exchange minimum" in status["latest_entry_rejection_reason"]
+    _close_high_frequency_paper(experiment, original_risk, original_broker)
+
+
+def test_high_frequency_experiment_prevents_duplicate_symbols(
+    tmp_path, monkeypatch
+):
+    experiment, original_risk, original_broker, _ = _high_frequency_paper(
+        tmp_path, monkeypatch
+    )
+    candidate = _candidate(1)
+    account = experiment.accounts[HIGH_FREQUENCY_STRATEGY]
+    account["book"].open_short(
+        candidate,
+        margin=0.128,
+        leverage=5,
+        fee_rate=0.001,
+        slippage_bps=5,
+        emergency_stop_roi_pct=5,
+        take_profit_roi_pct=10,
+        fixed_stop_roi_pct=5,
+        size_override=0.064,
+        minimum_amount=0,
+        minimum_cost=0,
+    )
+
+    experiment.process_signals({"TOP LOSERS": [candidate, candidate]})
+
+    assert len(account["book"].positions()) == 1
+    _close_high_frequency_paper(experiment, original_risk, original_broker)
+
+
+def test_high_frequency_experiment_closes_multiple_positions_once(
+    tmp_path, monkeypatch
+):
+    experiment, original_risk, original_broker, _ = _high_frequency_paper(
+        tmp_path, monkeypatch
+    )
+    account = experiment.accounts[HIGH_FREQUENCY_STRATEGY]
+    positions = []
+    for index in range(50):
+        candidate = _candidate(index)
+        position = account["book"].open_short(
+            candidate,
+            margin=0.128,
+            leverage=5,
+            fee_rate=0.001,
+            slippage_bps=5,
+            emergency_stop_roi_pct=5,
+            take_profit_roi_pct=10,
+            fixed_stop_roi_pct=5,
+            size_override=0.064,
+            minimum_amount=0,
+            minimum_cost=0,
+        )
+        positions.append(position)
+
+    for position in positions:
+        experiment._monitor_position(
+            HIGH_FREQUENCY_STRATEGY,
+            account,
+            position,
+            105.0,
+        )
+        experiment._monitor_position(
+            HIGH_FREQUENCY_STRATEGY,
+            account,
+            position,
+            105.0,
+        )
+
+    assert len(account["book"].positions()) == 0
+    assert account["history"].statistics()["total_trades"] == 50
+    trade_ids = {
+        trade["trade_id"]
+        for trade in account["history"].recent(limit=100)
+    }
+    assert len(trade_ids) == 50
+    trades = account["history"].recent(limit=100)
+    reconciled_pnl = sum(
+        float(trade["net_pnl"])
+        for trade in trades
+        if trade["net_pnl"] is not None
+    )
+    assert account["history"].statistics()["net_pnl"] == pytest.approx(reconciled_pnl)
+    assert account["risk"].daily_realized_pnl == pytest.approx(reconciled_pnl)
+    assert account["risk"].reconciled
     _close_high_frequency_paper(experiment, original_risk, original_broker)
 
 

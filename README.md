@@ -134,18 +134,18 @@ protective stops, and explicit controlled-live launch are still required.
 
 The paper engine also runs a separate **High-Frequency Paper Experiment** by
 default. It reuses the primary Top Losers entry filters and trailing/emergency
-exits, but evaluates up to the 30 largest 24-hour perpetual losers per scan
+exits, but evaluates up to the 50 largest 24-hour perpetual losers per scan
 instead of only the original top 10. Entry thresholds, leverage, fees, funding
 handling, slippage, and loss protections are not relaxed.
 
-The experiment starts with its own $8 virtual capital, allows at most three
+The experiment starts with its own $8 virtual capital, allows at most 50
 positions, limits aggregate margin to 80% of its active capital, and divides
-the per-position margin budget across those three slots. Its positions,
+the available 80% portfolio margin across the eligible qualified slots. Its positions,
 risk state, and trades are stored separately in `high_frequency_paper.db`;
 existing account balances and histories are not copied or pooled. Optional
 local `config.json` settings are `high_frequency_paper_enabled`,
 `high_frequency_starting_capital`, `high_frequency_max_positions`, and
-`high_frequency_universe_size` (defaults: enabled, $8, 3, and 30).
+`high_frequency_universe_size` (defaults: enabled, $8, 50, and 50).
 
 The Strategies page reports signals, positions, costs, and outcomes, then
 compares the original paper account and experiment only from the experiment's

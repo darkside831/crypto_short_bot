@@ -673,10 +673,27 @@ class _PortfolioBook:
         emergency_stop_roi_pct: float,
         take_profit_roi_pct: float,
         fixed_stop_roi_pct: float,
+        size_override: float | None = None,
+        minimum_amount: float = 0.0,
+        minimum_cost: float = 0.0,
+        contract_size: float = 1.0,
     ) -> dict:
         entry = float(candidate.close)
         if entry <= 0 or margin <= 0 or leverage <= 0:
             raise ValueError("forward paper position values must be positive")
+        size = (
+            float(size_override)
+            if size_override is not None
+            else margin * leverage / entry
+        )
+        if size <= 0:
+            raise ValueError("forward paper position size must be positive")
+        notional = size * entry * contract_size
+        if size < minimum_amount:
+            raise ValueError("forward paper position is below exchange minimum amount")
+        if notional < minimum_cost:
+            raise ValueError("forward paper position is below exchange minimum cost")
+        margin = notional / leverage
         position_id = str(uuid.uuid4())
         emergency = entry * (1.0 + emergency_stop_roi_pct / (100.0 * leverage))
         take_profit = entry * (1.0 - take_profit_roi_pct / (100.0 * leverage))
@@ -709,7 +726,7 @@ class _PortfolioBook:
                         candidate.symbol,
                         entry,
                         entry,
-                        margin * leverage / entry,
+                        size,
                         margin,
                         leverage,
                         _utc_now(),
@@ -1117,6 +1134,66 @@ class StrategyForwardPaper:
                     blocked_reasons.append("portfolio simulated margin cap reached")
                     break
 
+                market = self.exchange.exchange.market(candidate.symbol)
+                market_fee = market.get("taker") if market else None
+                fee_rate = (
+                    float(market_fee)
+                    if market_fee is not None and float(market_fee) >= 0
+                    else float(self.config.get("paper_taker_fee_rate", 0.0005))
+                )
+                size_override = None
+                minimum_amount = 0.0
+                minimum_cost = 0.0
+                contract_size = float(market.get("contractSize") or 1.0)
+                if strategy == HIGH_FREQUENCY_STRATEGY:
+                    raw_size = (
+                        margin * float(self.config["leverage"])
+                        / (float(candidate.close) * contract_size)
+                    )
+                    amount_precision = getattr(
+                        self.exchange.exchange,
+                        "amount_to_precision",
+                        None,
+                    )
+                    if callable(amount_precision):
+                        try:
+                            size_override = float(
+                                amount_precision(candidate.symbol, raw_size)
+                            )
+                        except Exception:
+                            size_override = raw_size
+                    else:
+                        size_override = raw_size
+                    minimum_amount = float(
+                        (market.get("limits", {}).get("amount") or {}).get("min")
+                        or 0.0
+                    )
+                    minimum_cost = float(
+                        (market.get("limits", {}).get("cost") or {}).get("min")
+                        or 0.0
+                    )
+                    notional = (
+                        size_override
+                        * float(candidate.close)
+                        * contract_size
+                    )
+                    margin = notional / float(self.config["leverage"])
+                    if size_override < minimum_amount:
+                        blocked_reasons.append(
+                            f"{candidate.symbol} below exchange minimum amount"
+                        )
+                        continue
+                    if notional < minimum_cost:
+                        blocked_reasons.append(
+                            f"{candidate.symbol} below exchange minimum notional"
+                        )
+                        continue
+                    if margin <= 0:
+                        blocked_reasons.append(
+                            f"{candidate.symbol} produces no valid position margin"
+                        )
+                        continue
+
                 correlated_margin, max_correlation = book.correlation_to_positions(
                     candidate.symbol,
                     candidate.market_returns,
@@ -1131,13 +1208,6 @@ class StrategyForwardPaper:
                     )
                     continue
 
-                market = self.exchange.exchange.market(candidate.symbol)
-                market_fee = market.get("taker") if market else None
-                fee_rate = (
-                    float(market_fee)
-                    if market_fee is not None and float(market_fee) >= 0
-                    else float(self.config.get("paper_taker_fee_rate", 0.0005))
-                )
                 book.open_short(
                     candidate,
                     margin=margin,
@@ -1153,6 +1223,10 @@ class StrategyForwardPaper:
                     fixed_stop_roi_pct=float(
                         self.config.get("paper_fixed_stop_loss_gross_roi_pct", 5.0)
                     ),
+                    size_override=size_override,
+                    minimum_amount=minimum_amount,
+                    minimum_cost=minimum_cost,
+                    contract_size=contract_size,
                 )
                 opened += 1
 
@@ -1756,9 +1830,9 @@ class HighFrequencyPaperExperiment(StrategyForwardPaper):
         original_broker,
         operation_lock=None,
     ):
-        max_positions = int(config.get("high_frequency_max_positions", 3))
-        if not 1 <= max_positions <= 3:
-            raise ValueError("high-frequency experiment allows one to three positions")
+        max_positions = int(config.get("high_frequency_max_positions", 50))
+        if not 1 <= max_positions <= 50:
+            raise ValueError("high-frequency experiment allows one to fifty positions")
         portfolio_margin_pct = float(
             config.get("forward_max_portfolio_margin_pct", 80.0)
         )
@@ -2018,6 +2092,63 @@ class HighFrequencyPaperExperiment(StrategyForwardPaper):
         self._ensure_experiment_started()
         self._save_comparison_snapshot()
         super().process_signals({"TOP LOSERS": candidates})
+        minimum_reasons: dict[int, str] = {}
+        for candidate in candidates:
+            if candidate.score < threshold:
+                continue
+            try:
+                market = self.exchange.exchange.market(candidate.symbol)
+                contract_size = float(market.get("contractSize") or 1.0)
+                minimum_amount = float(
+                    (market.get("limits", {}).get("amount") or {}).get("min")
+                    or 0.0
+                )
+                minimum_cost = float(
+                    (market.get("limits", {}).get("cost") or {}).get("min")
+                    or 0.0
+                )
+                positions = self.book.positions()
+                remaining_margin = max(
+                    0.0,
+                    float(self.config["starting_active_capital"])
+                    * float(self.config["forward_max_portfolio_margin_pct"])
+                    / 100.0
+                    - sum(float(position["margin"]) for position in positions),
+                )
+                slot_margin = remaining_margin / max(
+                    1,
+                    int(self.config["forward_max_positions"])
+                    - len(positions),
+                )
+                raw_size = (
+                    slot_margin
+                    * float(self.config["leverage"])
+                    / (float(candidate.close) * contract_size)
+                )
+                amount_precision = getattr(
+                    self.exchange.exchange,
+                    "amount_to_precision",
+                    None,
+                )
+                size = (
+                    float(amount_precision(candidate.symbol, raw_size))
+                    if callable(amount_precision)
+                    else raw_size
+                )
+                notional = size * float(candidate.close) * contract_size
+                if size < minimum_amount:
+                    minimum_reasons[id(candidate)] = (
+                        f"{candidate.symbol} below exchange minimum amount"
+                    )
+                elif notional < minimum_cost:
+                    minimum_reasons[id(candidate)] = (
+                        f"{candidate.symbol} below exchange minimum notional"
+                    )
+            except Exception as exc:
+                minimum_reasons[id(candidate)] = (
+                    f"{candidate.symbol} exchange sizing unavailable: "
+                    f"{type(exc).__name__}"
+                )
         after = self.book.positions()
         opened_by_symbol = {
             position["symbol"]: position
@@ -2046,7 +2177,11 @@ class HighFrequencyPaperExperiment(StrategyForwardPaper):
                     reason = "completed-candle signal already processed"
                 elif detected:
                     disposition = "REJECTED"
-                    reason = "; ".join(candidate.rejection_reasons) or blocked_reason
+                    reason = (
+                        minimum_reasons.get(id(candidate))
+                        or "; ".join(candidate.rejection_reasons)
+                        or blocked_reason
+                    )
                 else:
                     disposition = "BELOW_THRESHOLD"
                     reason = "; ".join(candidate.rejection_reasons)
@@ -2082,6 +2217,13 @@ class HighFrequencyPaperExperiment(StrategyForwardPaper):
                         disposition,
                         reason,
                     ),
+                )
+            if minimum_reasons:
+                minimum_reason = "; ".join(dict.fromkeys(minimum_reasons.values()))
+                self.connection.execute(
+                    "UPDATE forward_scan_decisions SET blocked_reason=? "
+                    "WHERE id=(SELECT MAX(id) FROM forward_scan_decisions)",
+                    (minimum_reason,),
                 )
         self._save_comparison_snapshot()
 
@@ -2541,12 +2683,14 @@ def read_high_frequency_status(
             "experiment_started_at": started_at,
             "positions": positions,
             "position_count": len(positions),
-            "max_positions": int(config.get("high_frequency_max_positions", 3)),
+            "max_positions": int(config.get("high_frequency_max_positions", 50)),
             "active_capital": risk.active_capital,
             "saved_profits": risk.saved_profits,
             "available_margin": max(
                 0.0, float(risk.active_capital) - float(exposure["margin_exposure"])
             ),
+            "margin_exposure": float(exposure["margin_exposure"]),
+            "notional_exposure": float(exposure["notional_exposure"]),
             "current_equity": float(exposure["equity"]),
             "unrealized_pnl": float(exposure["unrealized_net_estimate"]),
             "completed_trades": stats["total_trades"],

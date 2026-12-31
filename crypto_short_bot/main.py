@@ -447,7 +447,7 @@ def run(
                         should_abort=lambda: runtime.get_status()
                         in {"paused", "stopped"},
                         high_frequency_universe_size=(
-                            int(config.get("high_frequency_universe_size", 30))
+                            int(config.get("high_frequency_universe_size", 50))
                             if high_frequency_paper
                             else 0
                         ),

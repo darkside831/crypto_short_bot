@@ -129,7 +129,7 @@ def test_experiment_universe_expands_without_changing_primary_scanner():
         def __init__(self):
             self.markets = {
                 f"COIN{index}/USDT:USDT": {"swap": True, "active": True}
-                for index in range(35)
+                for index in range(50)
             }
             self.fetches = []
 
@@ -150,12 +150,12 @@ def test_experiment_universe_expands_without_changing_primary_scanner():
     primary, continuation, experiment = scan_strategies_and_experiment_once(
         {"weights": weights},
         exchange,
-        high_frequency_universe_size=30,
+        high_frequency_universe_size=50,
     )
 
     assert len(primary) == 10
     assert len(continuation) == 0
-    assert len(experiment) == 30
+    assert len(experiment) == 50
     assert {candidate.symbol for candidate in primary} <= {
         candidate.symbol for candidate in experiment
     }
