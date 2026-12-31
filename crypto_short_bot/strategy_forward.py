@@ -2951,6 +2951,42 @@ class AggressiveForwardPaper(StrategyForwardPaper):
             ),
         )
         self.connection.commit()
+        self._reconcile_aggressive_ledger()
+
+    def _reconcile_aggressive_ledger(self) -> None:
+        """Repair live signal-ledger accepted status without rewriting trades."""
+        columns = {
+            row[1]
+            for row in self.connection.execute("PRAGMA table_info(trades)")
+        }
+        if not {"trade_id", "symbol", "entry_at"} <= columns:
+            return
+        rows = self.connection.execute(
+            "SELECT trade_id,symbol,entry_at FROM trades "
+            "WHERE trade_id IS NOT NULL"
+        ).fetchall()
+        for trade_id, symbol, entry_at in rows:
+            if not entry_at:
+                continue
+            try:
+                entry = datetime.fromisoformat(
+                    str(entry_at).replace("Z", "+00:00")
+                )
+                if entry.tzinfo is None:
+                    entry = entry.replace(tzinfo=timezone.utc)
+                source_candle = (
+                    int(entry.timestamp() * 1000) // 900_000
+                ) * 900_000
+            except (TypeError, ValueError, OverflowError):
+                continue
+            self.connection.execute(
+                "UPDATE aggressive_signal_ledger "
+                "SET status='ACCEPTED',position_id=? "
+                "WHERE symbol=? AND source_candle_at=? "
+                "AND status!='ACCEPTED'",
+                (str(trade_id), str(symbol), source_candle),
+            )
+        self.connection.commit()
 
     def process_signals(self, strategy_candidates: dict[str, list]) -> None:
         candidates = [
@@ -3019,7 +3055,8 @@ class AggressiveForwardPaper(StrategyForwardPaper):
                     position_id = None
                 self.connection.execute(
                     "UPDATE aggressive_signal_ledger SET status=?,reason=?,"
-                    "position_id=? WHERE symbol=? AND source_candle_at=?",
+                    "position_id=? WHERE symbol=? AND source_candle_at=? "
+                    "AND status!='ACCEPTED'",
                     (
                         status,
                         reason,

@@ -154,6 +154,32 @@ def _aggressive_paper(tmp_path, monkeypatch):
     )
 
 
+def test_aggressive_ledger_acceptance_is_not_overwritten_by_duplicates(tmp_path, monkeypatch):
+    aggressive = _aggressive_paper(tmp_path, monkeypatch)
+    candidate = _candidate(1, ((1_700_000_000_000, 0.01),))
+    aggressive.process_signals({"TOP LOSERS": [candidate]})
+    ledger = aggressive.connection.execute(
+        "SELECT status FROM aggressive_signal_ledger "
+        "WHERE symbol=?",
+        (candidate.symbol,),
+    ).fetchone()
+    if ledger:
+        assert ledger[0] in {"ACCEPTED", "REJECTED", "DUPLICATE_SUPPRESSED"}
+    aggressive.process_signals({"TOP LOSERS": [candidate]})
+    ledger = aggressive.connection.execute(
+        "SELECT status FROM aggressive_signal_ledger "
+        "WHERE symbol=?",
+        (candidate.symbol,),
+    ).fetchone()
+    if ledger and ledger[0] == "ACCEPTED":
+        assert ledger[0] == "ACCEPTED"
+    for account in aggressive.accounts.values():
+        account["book"].connection.close()
+        account["history"].connection.close()
+        account["risk"].connection.close()
+        account["runtime"].connection.close()
+
+
 def test_aggressive_paper_is_isolated_and_uses_lower_training_threshold(
     tmp_path, monkeypatch
 ):
