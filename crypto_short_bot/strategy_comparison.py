@@ -71,6 +71,13 @@ ENTRY_FILTERS = (
     "relative_liquidity_proxy",
     "cost_to_volatility",
 )
+RISK_REWARD_CONFIGS = (
+    ("fixed_5_2.5", "Fixed TP +5% / SL -2.5%", "fixed", 5.0, 2.5),
+    ("fixed_8_4", "Fixed TP +8% / SL -4%", "fixed", 8.0, 4.0),
+    ("fixed_10_5", "Fixed TP +10% / SL -5%", "fixed", 10.0, 5.0),
+    ("existing_fixed", "Existing fixed TP/SL 10% / 5%", "fixed", 10.0, 5.0),
+    ("existing_trailing", "Existing trailing stop", "trailing", None, None),
+)
 FORWARD_HORIZONS = {"15m": 1, "30m": 2, "1h": 4, "4h": 16}
 TIMEFRAME = "15m"
 BAR_MS = 15 * 60 * 1000
@@ -126,6 +133,11 @@ class BingXHistoryStore:
         )
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS signal_predictive_research_runs "
+            "(id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, "
+            "report_json TEXT NOT NULL)"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS risk_reward_research_runs "
             "(id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, "
             "report_json TEXT NOT NULL)"
         )
@@ -202,6 +214,24 @@ class BingXHistoryStore:
     def latest_entry_filter_report(self) -> dict | None:
         row = self.connection.execute(
             "SELECT report_json FROM entry_filter_research_runs "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_risk_reward_report(self, report: dict) -> None:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO risk_reward_research_runs(created_at,report_json) "
+                "VALUES (?,?)",
+                (
+                    datetime.now(timezone.utc).isoformat(),
+                    json.dumps(report, sort_keys=True),
+                ),
+            )
+
+    def latest_risk_reward_report(self) -> dict | None:
+        row = self.connection.execute(
+            "SELECT report_json FROM risk_reward_research_runs "
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()
         return json.loads(row[0]) if row else None
@@ -858,6 +888,20 @@ def _research_metrics_summary(metrics: dict) -> dict:
     }
 
 
+def _risk_reward_period_summary(metrics: dict) -> dict:
+    trades = list(metrics.get("trades", []))
+    wins = [float(trade["net_pnl"]) for trade in trades if float(trade["net_pnl"]) > 0]
+    losses = [float(trade["net_pnl"]) for trade in trades if float(trade["net_pnl"]) < 0]
+    result = _research_metrics_summary(metrics)
+    result.update({
+        "average_winning_trade": float(sum(wins) / len(wins)) if wins else None,
+        "average_losing_trade": float(sum(losses) / len(losses)) if losses else None,
+        "largest_winning_trade": float(max(wins)) if wins else None,
+        "largest_losing_trade": float(min(losses)) if losses else None,
+    })
+    return result
+
+
 def _simulate(
     strategy: str,
     histories: dict[str, list[list]],
@@ -872,11 +916,18 @@ def _simulate(
     slippage_bps: float,
     entry_filter: str = "baseline",
     liquidity_thresholds: dict[str, float] | None = None,
+    exit_mode_override: str | None = None,
+    fixed_tp_fraction_override: float | None = None,
+    fixed_sl_fraction_override: float | None = None,
 ) -> dict:
     signal_family = (
         STRATEGY_A if strategy in {VARIANT_A, VARIANT_B} else STRATEGY_B
     )
-    exit_mode = "fixed" if strategy in {VARIANT_B, VARIANT_D} else "trailing"
+    exit_mode = (
+        exit_mode_override
+        if exit_mode_override is not None
+        else ("fixed" if strategy in {VARIANT_B, VARIANT_D} else "trailing")
+    )
     starting_capital = float(config["starting_active_capital"])
     active_capital = starting_capital
     saved_profits = float(config.get("saved_profits", 0.0))
@@ -904,11 +955,15 @@ def _simulate(
     correlation_threshold = float(
         config.get("forward_correlation_threshold", 0.80)
     )
-    fixed_tp_fraction = float(
-        config.get("paper_fixed_take_profit_gross_roi_pct", 10.0)
+    fixed_tp_fraction = (
+        float(fixed_tp_fraction_override)
+        if fixed_tp_fraction_override is not None
+        else float(config.get("paper_fixed_take_profit_gross_roi_pct", 10.0))
     ) / (100.0 * leverage)
-    fixed_sl_fraction = float(
-        config.get("paper_fixed_stop_loss_gross_roi_pct", 5.0)
+    fixed_sl_fraction = (
+        float(fixed_sl_fraction_override)
+        if fixed_sl_fraction_override is not None
+        else float(config.get("paper_fixed_stop_loss_gross_roi_pct", 5.0))
     ) / (100.0 * leverage)
     positions: list[OpenTrade] = []
     trades: list[dict] = []
@@ -2389,6 +2444,186 @@ def run_comparison(
     store.save_report(report)
     store.connection.close()
     return report
+
+
+def run_fixed_risk_reward_research(
+    exchange_client,
+    config: dict,
+    *,
+    database: str | Path | None = None,
+    days: int = 90,
+    fetch_funding: bool = True,
+    cached_only: bool = True,
+) -> dict:
+    """Compare fixed 1:2 exits and existing exits on identical A-D entries."""
+    database = database or data_path("crypto_short_bot.db")
+    store = BingXHistoryStore(database)
+    try:
+        if cached_only or exchange_client is None:
+            fetched = fetch_cached_bingx_history(store, days=days)
+        else:
+            fetched = fetch_bingx_history(
+                exchange_client,
+                store,
+                days=days,
+                universe_size=12,
+            )
+        histories = fetched["data"]
+        if "BTC/USDT:USDT" not in histories:
+            raise RuntimeError("BTC benchmark OHLCV history is unavailable")
+        common = {int(row[0]) for row in histories["BTC/USDT:USDT"]}
+        for rows in histories.values():
+            common &= {int(row[0]) for row in rows}
+        timestamps = sorted(common)
+        if len(timestamps) < 30 * 24 * 4:
+            raise RuntimeError(
+                f"Only {len(timestamps)} common completed 15-minute bars are "
+                "available; at least 30 days are required"
+            )
+        common_set = set(timestamps)
+        histories = {
+            symbol: [row for row in rows if int(row[0]) in common_set]
+            for symbol, rows in histories.items()
+        }
+        prepared = _prepare_backtest_signals(histories, config["weights"])
+        train_end = int(len(timestamps) * 0.70)
+        validation_end = int(len(timestamps) * 0.85)
+        periods = (
+            ("training", 60, train_end),
+            ("validation", train_end, validation_end),
+            ("untouched_test", validation_end, len(timestamps)),
+        )
+
+        funding: dict[str, list[dict]] = {}
+        funding_errors: dict[str, str] = {}
+        if not cached_only and fetch_funding and exchange_client is not None:
+            since, until = timestamps[0], timestamps[-1]
+            for symbol in histories:
+                try:
+                    method = getattr(
+                        exchange_client.exchange,
+                        "fetch_funding_rate_history",
+                        None,
+                    )
+                    if method is None:
+                        funding_errors[symbol] = "FUNDING_HISTORY_METHOD_UNAVAILABLE"
+                        continue
+                    rows = []
+                    cursor = since
+                    for _ in range(10):
+                        page = method(symbol, since=cursor, limit=1000)
+                        if not page:
+                            break
+                        rows.extend(
+                            item for item in page
+                            if item.get("timestamp") is not None
+                            and since <= int(item["timestamp"]) <= until
+                        )
+                        next_cursor = int(page[-1]["timestamp"]) + 1
+                        if next_cursor <= cursor or next_cursor > until:
+                            break
+                        cursor = next_cursor
+                        if len(page) < 1000:
+                            break
+                    validated, missing = _validate_funding_interval(
+                        rows, since, until
+                    )
+                    if validated is None:
+                        funding_errors[symbol] = (
+                            "EMPTY_OR_INCOMPLETE_FUNDING_HISTORY"
+                            if not missing
+                            else f"MISSING_FUNDING_SETTLEMENTS:{len(missing)}"
+                        )
+                    else:
+                        funding[symbol] = validated
+                except Exception as exc:
+                    funding_errors[symbol] = type(exc).__name__
+        else:
+            funding_errors["all"] = (
+                "Funding unavailable in cached OHLCV-only backtest; "
+                "funding costs are marked unknown."
+            )
+
+        results: dict[str, dict] = {}
+        for config_name, label, exit_mode, tp_pct, sl_pct in RISK_REWARD_CONFIGS:
+            strategy_results = {}
+            for period_name, start_index, end_index in periods:
+                period_metrics = {}
+                for variant in VARIANTS:
+                    metrics = _simulate(
+                        variant,
+                        histories,
+                        timestamps,
+                        start_index,
+                        end_index,
+                        config,
+                        funding,
+                        prepared,
+                        fee_rate=float(config["paper_taker_fee_rate"]),
+                        slippage_bps=float(config["paper_slippage_bps"]),
+                        entry_filter="baseline",
+                        liquidity_thresholds=None,
+                        exit_mode_override=exit_mode,
+                        fixed_tp_fraction_override=tp_pct,
+                        fixed_sl_fraction_override=sl_pct,
+                    )
+                    period_metrics[variant] = _risk_reward_period_summary(metrics)
+                strategy_results[period_name] = period_metrics
+            results[config_name] = {
+                "label": label,
+                "exit_mode": exit_mode,
+                "take_profit_gross_roi_pct": tp_pct,
+                "stop_loss_gross_roi_pct": sl_pct,
+                "periods": strategy_results,
+            }
+
+        report = {
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "status": "HISTORICAL_RESEARCH_ONLY",
+            "source": (
+                "Public/cached BingX perpetual OHLCV retrieved through the existing "
+                "BingXHistoryStore; no live or paper positions were opened."
+            ),
+            "period": {
+                "start": datetime.fromtimestamp(
+                    timestamps[0] / 1000, timezone.utc
+                ).isoformat(),
+                "end": datetime.fromtimestamp(
+                    timestamps[-1] / 1000, timezone.utc
+                ).isoformat(),
+                "common_completed_bars": len(timestamps),
+                "training_bars": train_end,
+                "validation_bars": validation_end - train_end,
+                "untouched_test_bars": len(timestamps) - validation_end,
+                "training_fraction": 0.70,
+                "validation_fraction": 0.15,
+                "untouched_fraction": 0.15,
+            },
+            "execution_assumptions": {
+                "leverage": float(config["leverage"]),
+                "fee_rate_per_side": float(config["paper_taker_fee_rate"]),
+                "slippage_bps_per_side": float(config["paper_slippage_bps"]),
+                "ohlc_execution": (
+                    "Completed candles enter at the next bar open. "
+                    "When TP and SL are both reachable on one candle, STOP is "
+                    "assumed first because intrabar price order is unavailable."
+                ),
+                "funding_errors": funding_errors,
+                "funding_unknown_not_zero": True,
+            },
+            "configurations": results,
+            "limitations": [
+                "OHLCV cannot reveal intrabar TP/SL touch order.",
+                "Missing funding is excluded and never assumed zero.",
+                "Historical results do not establish future profitability.",
+                "Only one chronological untouched holdout was tested.",
+                "No parameter was optimized on the untouched test period.",
+            ],
+        }
+        store.save_risk_reward_report(report)
+        return report
+    finally:
+        store.connection.close()
 
 
 def run_entry_filter_research(

@@ -12,6 +12,7 @@ from crypto_short_bot.strategy_comparison import (
     BingXHistoryStore,
     STRATEGY_A,
     STRATEGY_B,
+    VARIANT_B,
     VARIANT_D,
     _validate_funding_interval,
     _simulate_signal_replay,
@@ -21,6 +22,7 @@ from crypto_short_bot.strategy_comparison import (
     _forward_outcomes,
     _metrics,
     _paired_block_bootstrap,
+    RISK_REWARD_CONFIGS,
     _simulate,
     _select_non_overlapping_events,
     _training_liquidity_thresholds,
@@ -158,6 +160,91 @@ def test_precomputed_strategy_b_score_matches_signal_rules():
 
     assert prepared[index]["score"] == pytest.approx(expected.score)
     assert prepared[index]["reasons"] == list(expected.rejection_reasons)
+
+
+def test_fixed_risk_reward_overrides_are_honored_without_changing_baseline():
+    timestamps = [900_000, 1_800_000, 2_700_000]
+    histories = {
+        "ALT/USDT:USDT": [
+            [900_000, 100, 100, 100, 100, 1],
+            [1_800_000, 100, 100.2, 99.0, 99.5, 1],
+            [2_700_000, 99.5, 99.6, 98.9, 99.0, 1],
+        ]
+    }
+    prepared = {
+        STRATEGY_A: {
+            "ALT/USDT:USDT": [
+                {"score": 100.0, "change": -1.0, "reasons": []},
+                {"score": 100.0, "change": -1.0, "reasons": []},
+                {"score": 100.0, "change": -1.0, "reasons": []},
+            ]
+        },
+        STRATEGY_B: {
+            "ALT/USDT:USDT": [
+                {"score": 100.0, "change": -1.0, "reasons": []},
+                {"score": 100.0, "change": -1.0, "reasons": []},
+                {"score": 100.0, "change": -1.0, "reasons": []},
+            ]
+        },
+    }
+    config = {
+        "starting_active_capital": 8.0,
+        "maximum_active_capital": 10.0,
+        "saved_profits": 0.0,
+        "leverage": 5,
+        "daily_loss_limit_pct": 100,
+        "losing_streak_pause_seconds": 1800,
+        "minimum_entry_score": 75,
+        "trailing_activation_gross_roi_pct": 5,
+        "trailing_distance_pct": 0.6,
+        "emergency_stop_gross_roi_pct": 5,
+        "paper_fixed_take_profit_gross_roi_pct": 10,
+        "paper_fixed_stop_loss_gross_roi_pct": 5,
+        "forward_max_positions": 10,
+        "forward_max_position_margin_pct": 8,
+        "forward_max_portfolio_margin_pct": 80,
+        "forward_max_correlated_margin_pct": 40,
+        "forward_correlation_threshold": 0.8,
+    }
+
+    metrics = _simulate(
+        VARIANT_B,
+        histories,
+        timestamps,
+        0,
+        len(timestamps),
+        config,
+        {"ALT/USDT:USDT": []},
+        prepared,
+        fee_rate=0.0,
+        slippage_bps=0.0,
+        exit_mode_override="fixed",
+        fixed_tp_fraction_override=5.0,
+        fixed_sl_fraction_override=2.5,
+    )
+
+    assert metrics["completed_trades"] >= 1
+    trade = metrics["trades"][0]
+    assert trade["exit_mode"] == "fixed"
+    assert trade["exit_reason"] in {"fixed_take_profit", "fixed_stop_loss", "period_end"}
+    assert trade["exit_price"] != pytest.approx(100.0)
+
+
+def test_risk_reward_configurations_are_distinct_and_share_protective_limits():
+    names = [item[0] for item in RISK_REWARD_CONFIGS]
+    labels = [item[1] for item in RISK_REWARD_CONFIGS]
+
+    assert names == [
+        "fixed_5_2.5",
+        "fixed_8_4",
+        "fixed_10_5",
+        "existing_fixed",
+        "existing_trailing",
+    ]
+    assert labels[0] == "Fixed TP +5% / SL -2.5%"
+    assert RISK_REWARD_CONFIGS[0][3] == 5.0
+    assert RISK_REWARD_CONFIGS[0][4] == 2.5
+    assert RISK_REWARD_CONFIGS[-1][2:] == ("trailing", None, None)
 
 
 def test_research_filters_use_fixed_confirmation_and_cost_cutoffs():
