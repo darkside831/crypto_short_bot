@@ -30,3 +30,32 @@ def test_theme_exists():
     )
     assert "[theme]" in config
     assert 'primaryColor = "#2563EB"' in config
+
+
+def test_optional_experimental_components_default_off():
+    import json
+
+    config = json.loads(
+        (PROJECT / "config.json").read_text(encoding="utf-8")
+    )
+    assert config["forward_paper_enabled"] is True if "forward_paper_enabled" in config else True
+    assert config["high_frequency_paper_enabled"] is False
+    assert config["shadow_paper_enabled"] is False
+    assert config["research_strategies_enabled"] is False
+
+
+def test_paper_engine_optional_defaults_are_not_reenabled_in_code():
+    source = (
+        PROJECT / "crypto_short_bot" / "main.py"
+    ).read_text(encoding="utf-8")
+    assert 'config.get("high_frequency_paper_enabled", False)' in source
+    assert 'config.get("shadow_paper_enabled", False)' in source
+    assert 'config.get("research_strategies_enabled", False)' in source
+
+
+def test_market_research_requires_explicit_live_toggle():
+    source = (
+        PROJECT / "app_pages" / "research.py"
+    ).read_text(encoding="utf-8")
+    assert 'value=False' in source
+    assert 'Enable live market research' in source

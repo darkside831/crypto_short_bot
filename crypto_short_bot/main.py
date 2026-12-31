@@ -391,14 +391,14 @@ def run(
                 operation_lock=operation_lock,
             )
             forward_paper.start()
-        if config.get("shadow_paper_enabled", True):
+        if config.get("shadow_paper_enabled", False):
             shadow_paper = ShadowForwardPaper(
                 config,
                 monitor_exchange,
                 operation_lock=operation_lock,
             )
             shadow_paper.start()
-        if config.get("high_frequency_paper_enabled", True):
+        if config.get("high_frequency_paper_enabled", False):
             high_frequency_paper = HighFrequencyPaperExperiment(
                 config,
                 monitor_exchange,
@@ -407,7 +407,7 @@ def run(
                 operation_lock=operation_lock,
             )
             high_frequency_paper.start()
-        if config.get("research_strategies_enabled", True):
+        if config.get("research_strategies_enabled", False):
             try:
                 research_suite = ResearchStrategySuite(
                     config,

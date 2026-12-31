@@ -159,7 +159,8 @@ def test_remote_dashboard_gates_local_engine_controls():
     research = (project / "app_pages" / "research.py").read_text(encoding="utf-8")
 
     assert 'disabled=REMOTE_DASHBOARD' in home
-    assert "REMOTE_DASHBOARD else get_research()" in research
+    assert 'disabled=REMOTE_DASHBOARD' in research
+    assert 'enable_live_research' in research
 
 
 def test_systemd_service_is_restartable_and_paper_only():

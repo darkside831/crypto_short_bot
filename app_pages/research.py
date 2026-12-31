@@ -80,6 +80,13 @@ st.warning(
     "UNVALIDATED RESEARCH SIGNAL — NOT A REAL-MONEY TRADE RECOMMENDATION",
     icon=":material/warning:",
 )
+enable_live_research = st.toggle(
+    "Enable live market research",
+    value=False,
+    key="enable_live_market_research",
+    disabled=REMOTE_DASHBOARD,
+    help="Optional collection worker. It does not create paper trades or submit orders.",
+)
 
 
 @st.cache_resource
@@ -130,10 +137,23 @@ def research_view():
             close_store = True
             research = None
         else:
-            research = (
-                None if REMOTE_DASHBOARD else get_research()
-            ) if selected_source == "local" else None
-            store = research.store
+            if selected_source == "local" and enable_live_research and not REMOTE_DASHBOARD:
+                research = get_research()
+                store = research.store
+            else:
+                research = None
+                local_database = data_path("market_pressure.db")
+                if not local_database.is_file():
+                    st.info(
+                        "Live market research is optional and currently disabled. "
+                        "Enable it to start a read-only research collector."
+                    )
+                    return
+                store = MarketPressureStore(
+                    local_database,
+                    readonly=True,
+                )
+                close_store = True
         report = market_pressure_report(
             store,
             fee_rate_fallback=float(CONFIG.get("paper_taker_fee_rate", 0.0005)),
@@ -154,6 +174,10 @@ def research_view():
     state_label = (
         "IMPORTED SNAPSHOT"
         if imported_snapshot
+        else "OPTIONAL OFF"
+        if selected_source == "local"
+        and not enable_live_research
+        and not REMOTE_DASHBOARD
         else state
         if state in {"CONNECTED", "RECONNECTING", "STALE DATA", "OFFLINE"}
         else "Needs attention"

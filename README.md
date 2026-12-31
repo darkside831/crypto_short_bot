@@ -156,6 +156,14 @@ deployed margin), not a standard risk-adjusted return. Unresolved funding and
 incomplete costs are labeled separately. The experiment is paper-only and
 never submits exchange orders; more trades do not imply better profitability.
 
+### Optional experimental portfolios
+
+The core paper engine starts A-D forward portfolios and the original paper
+account only. High-frequency, A/B shadow, and E/F/G research portfolios remain
+available but are disabled by default in `config.json`. Enable them explicitly
+only when those independent observations are needed. The Market Research page
+also keeps its live collector off until the user enables it.
+
 ### Independent A/B shadow paper portfolios
 
 The forward paper engine also runs `A-SHADOW` and `B-SHADOW`, independent $8
