@@ -201,15 +201,15 @@ def sync_github_plus5_snapshot(
     *,
     repository: str,
     cache_dir: str | Path | None = None,
-    gh_executable: str = "gh",
+    project_dir: str | Path | None = None,
 ) -> Path:
     from .github_research_store import import_latest_snapshot, verify_snapshot
 
     imported = import_latest_snapshot(
         repository,
         cache_dir=cache_dir,
-        gh_executable=gh_executable,
         require_plus5=True,
+        project_dir=project_dir,
     )
     manifest = verify_snapshot(imported)
     database_path = imported / "strategy_plus5_cloud.db"

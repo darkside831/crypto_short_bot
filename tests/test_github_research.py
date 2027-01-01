@@ -1,4 +1,5 @@
 import hashlib
+from io import BytesIO
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import pytest
 
 from crypto_short_bot import github_actions_budget
 from crypto_short_bot.github_research_store import (
+    _download_snapshot_from_https,
     import_latest_snapshot,
     verify_snapshot,
 )
@@ -265,13 +267,11 @@ def test_github_plus5_import_stays_separate_from_local_portfolio(
     local_portfolio.write_bytes(b"local portfolio is untouched")
     cache = tmp_path / "github-cache"
 
-    def fake_clone(arguments, **_kwargs):
-        shutil.copytree(source, Path(arguments[4]))
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
     monkeypatch.setattr(
-        "crypto_short_bot.github_research_store.subprocess.run",
-        fake_clone,
+        "crypto_short_bot.github_research_store._fetch_snapshot_from_git",
+        lambda staging, **_kwargs: shutil.copytree(
+            source, staging, dirs_exist_ok=True
+        ),
     )
     imported_database = sync_github_plus5_snapshot(
         repository="owner/private-research",
@@ -401,13 +401,11 @@ def test_github_import_checks_repository_and_does_not_replace_local_data(
     local_history.write_bytes(b"untouched local history")
     cache = tmp_path / "cache"
 
-    def fake_clone(arguments, **_kwargs):
-        shutil.copytree(source, Path(arguments[4]))
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
     monkeypatch.setattr(
-        "crypto_short_bot.github_research_store.subprocess.run",
-        fake_clone,
+        "crypto_short_bot.github_research_store._fetch_snapshot_from_git",
+        lambda staging, **_kwargs: shutil.copytree(
+            source, staging, dirs_exist_ok=True
+        ),
     )
     imported = import_latest_snapshot(
         "owner/private-research",
@@ -419,6 +417,61 @@ def test_github_import_checks_repository_and_does_not_replace_local_data(
     assert not (imported / ".git").exists()
     with pytest.raises(ValueError, match="owner/name"):
         import_latest_snapshot("../private-research", cache_dir=cache)
+
+
+def test_github_import_falls_back_to_https_without_gh(
+    tmp_path,
+    monkeypatch,
+):
+    source = tmp_path / "source-snapshot"
+    source.mkdir()
+    _make_snapshot(source, monkeypatch)
+    cache = tmp_path / "cache"
+
+    def fail_git(*_args, **_kwargs):
+        raise RuntimeError("git credentials unavailable")
+
+    def fake_https(staging, _repository):
+        shutil.copytree(source, staging, dirs_exist_ok=True)
+
+    monkeypatch.setattr(
+        "crypto_short_bot.github_research_store._fetch_snapshot_from_git",
+        fail_git,
+    )
+    monkeypatch.setattr(
+        "crypto_short_bot.github_research_store._download_snapshot_from_https",
+        fake_https,
+    )
+
+    imported = import_latest_snapshot(
+        "owner/private-research",
+        cache_dir=cache,
+    )
+
+    assert verify_snapshot(imported)["source"] == "BingX public market data"
+
+
+def test_github_https_fallback_uses_bounded_timeout(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_urlopen(request, *, timeout):
+        calls.append((request.full_url, timeout))
+        return BytesIO(b"snapshot file")
+
+    monkeypatch.setattr(
+        "crypto_short_bot.github_research_store.urllib.request.urlopen",
+        fake_urlopen,
+    )
+    _download_snapshot_from_https(tmp_path, "owner/repository")
+
+    assert len(calls) == 4
+    assert all(timeout == 15 for _url, timeout in calls)
+    assert {Path(url).name for url, _timeout in calls} == {
+        "strategy_plus5_cloud.db",
+        "market_pressure.db",
+        "snapshot_manifest.json",
+        "frozen_config.json",
+    }
 
 
 def test_corrupt_snapshot_is_rejected_without_using_its_database(tmp_path, monkeypatch):

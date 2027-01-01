@@ -8,6 +8,9 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -20,6 +23,12 @@ _DATABASE_NAME = "market_pressure.db"
 _PLUS5_DATABASE_NAME = "strategy_plus5_cloud.db"
 _MANIFEST_NAME = "snapshot_manifest.json"
 _CONFIG_NAME = "frozen_config.json"
+_SNAPSHOT_FILES = (
+    _PLUS5_DATABASE_NAME,
+    _DATABASE_NAME,
+    _MANIFEST_NAME,
+    _CONFIG_NAME,
+)
 
 
 def _sha256(path: Path) -> str:
@@ -152,12 +161,103 @@ def list_imported_snapshots(cache_dir: str | Path | None = None) -> list[dict[st
     return sorted(snapshots, key=lambda item: item["created_at"], reverse=True)
 
 
+def _fetch_snapshot_from_git(
+    staging: Path,
+    *,
+    repository: str,
+    project_dir: str | Path,
+) -> None:
+    git = shutil.which("git")
+    if not git:
+        raise RuntimeError("Git is unavailable")
+    project = Path(project_dir).expanduser().resolve()
+    remote = subprocess.run(
+        [git, "-C", str(project), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    expected_suffix = f"github.com/{repository}".lower()
+    remote_url = remote.stdout.strip().lower().removesuffix(".git")
+    expected_suffixes = (
+        expected_suffix,
+        expected_suffix.replace("github.com/", "github.com:"),
+    )
+    if remote.returncode or not remote_url.endswith(expected_suffixes):
+        raise RuntimeError(
+            f"origin does not point to the requested GitHub repository {repository}"
+        )
+
+    fetched = subprocess.run(
+        [
+            git,
+            "-C",
+            str(project),
+            "fetch",
+            "--no-tags",
+            "--depth=1",
+            "origin",
+            "research-state",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    if fetched.returncode:
+        raise RuntimeError(
+            "git fetch origin research-state failed: "
+            + (fetched.stderr.strip() or f"git exited {fetched.returncode}")
+        )
+
+    for name in _SNAPSHOT_FILES:
+        result = subprocess.run(
+            [git, "-C", str(project), "show", f"FETCH_HEAD:{name}"],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode:
+            raise RuntimeError(
+                f"could not extract {name} from FETCH_HEAD: "
+                + result.stderr.decode("utf-8", errors="replace").strip()
+            )
+        (staging / name).write_bytes(result.stdout)
+
+
+def _download_snapshot_from_https(staging: Path, repository: str) -> None:
+    token = os.getenv("GH_TOKEN") or os.getenv("GITHUB_TOKEN")
+    for name in _SNAPSHOT_FILES:
+        url = (
+            f"https://raw.githubusercontent.com/{repository}/research-state/{name}"
+        )
+        headers = {"User-Agent": "crypto-short-bot-cloud-sync"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                request = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    (staging / name).write_bytes(response.read())
+                break
+            except (OSError, urllib.error.URLError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+        else:
+            raise RuntimeError(
+                f"HTTPS download failed for {name} after 3 attempts"
+            ) from last_error
+
+
 def import_latest_snapshot(
     repository: str,
     *,
     cache_dir: str | Path | None = None,
-    gh_executable: str = "gh",
     require_plus5: bool = False,
+    project_dir: str | Path | None = None,
 ) -> Path:
     repository_parts = repository.split("/")
     if (
@@ -174,46 +274,25 @@ def import_latest_snapshot(
     ).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     staging = root / f".import-{uuid.uuid4().hex}"
+    staging.mkdir(mode=0o700)
     try:
-        result = None
-        for attempt in range(1, 4):
-            if staging.exists():
-                shutil.rmtree(staging)
+        try:
+            _fetch_snapshot_from_git(
+                staging,
+                repository=repository,
+                project_dir=project_dir or Path(__file__).resolve().parents[1],
+            )
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as git_error:
+            shutil.rmtree(staging)
+            staging.mkdir(mode=0o700)
             try:
-                result = subprocess.run(
-                    [
-                        gh_executable,
-                        "repo",
-                        "clone",
-                        repository,
-                        str(staging),
-                        "--",
-                        "--branch",
-                        "research-state",
-                        "--depth",
-                        "1",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                if attempt == 3:
-                    raise RuntimeError(
-                        "GitHub CLI was unavailable or the snapshot download "
-                        "timed out after 3 attempts"
-                    ) from exc
-            else:
-                if result.returncode == 0:
-                    break
-                detail = result.stderr.strip() or result.stdout.strip()
-                if attempt == 3:
-                    raise RuntimeError(
-                        "Could not download private research state with GitHub CLI "
-                        "after 3 attempts. "
-                        + (detail or f"gh exited {result.returncode}")
-                    )
+                _download_snapshot_from_https(staging, repository)
+            except (OSError, RuntimeError, urllib.error.URLError) as https_error:
+                raise RuntimeError(
+                    "Could not fetch the private research-state snapshot with Git "
+                    "or HTTPS. Git error: "
+                    f"{git_error}; HTTPS error: {https_error}"
+                ) from https_error
         manifest = verify_snapshot(staging)
         if require_plus5 and not manifest.get("plus5_database"):
             raise ValueError(
