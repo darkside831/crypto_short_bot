@@ -54,18 +54,36 @@ jobs:
           set -e
           if [ "$branch_status" -eq 0 ]; then
             git fetch --depth=1 origin refs/heads/research-state:refs/remotes/origin/research-state
-            git show FETCH_HEAD:market_pressure.db > "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db"
-            git show FETCH_HEAD:snapshot_manifest.json > "$RUNNER_TEMP/prior-research-state/snapshot_manifest.json"
-            cp "$RUNNER_TEMP/prior-research-state/snapshot_manifest.json" \
-              "$CRYPTO_SHORT_BOT_DATA_DIR/snapshot_manifest.json"
-            git show FETCH_HEAD:frozen_config.json > "$RUNNER_TEMP/prior-research-state/frozen_config.json"
-            cp "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" "$RUNNER_TEMP/prior-research-state/market_pressure.db"
-            if git cat-file -e FETCH_HEAD:strategy_plus5_cloud.db 2>/dev/null; then
-              git show FETCH_HEAD:strategy_plus5_cloud.db > "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db"
-              cp "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db" \
-                "$RUNNER_TEMP/prior-research-state/strategy_plus5_cloud.db"
+            if git cat-file -e FETCH_HEAD:market_pressure.db 2>/dev/null &&
+               git cat-file -e FETCH_HEAD:snapshot_manifest.json 2>/dev/null &&
+               git cat-file -e FETCH_HEAD:frozen_config.json 2>/dev/null; then
+              git show FETCH_HEAD:market_pressure.db > "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db"
+              git show FETCH_HEAD:snapshot_manifest.json > "$RUNNER_TEMP/prior-research-state/snapshot_manifest.json"
+              cp "$RUNNER_TEMP/prior-research-state/snapshot_manifest.json" \
+                "$CRYPTO_SHORT_BOT_DATA_DIR/snapshot_manifest.json"
+              git show FETCH_HEAD:frozen_config.json > "$RUNNER_TEMP/prior-research-state/frozen_config.json"
+              cp "$RUNNER_TEMP/prior-research-state/frozen_config.json" \
+                "$CRYPTO_SHORT_BOT_DATA_DIR/frozen_config.json"
+              cp "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" "$RUNNER_TEMP/prior-research-state/market_pressure.db"
+              if git cat-file -e FETCH_HEAD:strategy_plus5_cloud.db 2>/dev/null; then
+                git show FETCH_HEAD:strategy_plus5_cloud.db > "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db"
+                cp "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db" \
+                  "$RUNNER_TEMP/prior-research-state/strategy_plus5_cloud.db"
+              fi
+              set +e
+              python -c "from crypto_short_bot.github_research_store import verify_snapshot; verify_snapshot('$RUNNER_TEMP/prior-research-state')"
+              verify_status=$?
+              set -e
+              if [ "$verify_status" -ne 0 ]; then
+                echo "The existing research-state snapshot is incomplete or invalid; starting a separate research database."
+                rm -f "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" \
+                  "$CRYPTO_SHORT_BOT_DATA_DIR/snapshot_manifest.json" \
+                  "$CRYPTO_SHORT_BOT_DATA_DIR/frozen_config.json" \
+                  "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db"
+              fi
+            else
+              echo "The existing research-state branch has no complete research snapshot; starting a separate research database."
             fi
-            python -c "from crypto_short_bot.github_research_store import verify_snapshot; verify_snapshot('$RUNNER_TEMP/prior-research-state')"
           elif [ "$branch_status" -eq 2 ]; then
             echo "No research-state branch exists; starting a separate research database."
           else
