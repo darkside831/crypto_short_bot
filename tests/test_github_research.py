@@ -24,6 +24,7 @@ from crypto_short_bot.github_plus5_store import (
     open_cloud_plus5_position,
     process_completed_position_candles,
 )
+from crypto_short_bot.dashboard_data import cloud_plus5_dashboard_data
 from crypto_short_bot.github_research_worker import (
     load_frozen_config,
     run_once,
@@ -280,6 +281,11 @@ def test_github_plus5_import_stays_separate_from_local_portfolio(
     assert imported_database.is_file()
     assert imported_database.name == PLUS5_DATABASE_NAME
     assert local_portfolio.read_bytes() == b"local portfolio is untouched"
+    dashboard_data = cloud_plus5_dashboard_data(cache)
+    assert dashboard_data["metrics"]["total_equity"] == 8.0
+    assert dashboard_data["snapshot_at_utc"].endswith("UTC")
+    assert dashboard_data["snapshot_at_ist"].endswith("IST")
+    assert dashboard_data["synced_at_utc"].endswith("UTC")
 
 
 def test_bounded_plus5_worker_opens_only_qualified_bearish_candidate(

@@ -1,13 +1,103 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from .storage import connect_read_only_database
+
+
+_INDIA_TIMEZONE = ZoneInfo("Asia/Kolkata")
+
+
+def _format_cloud_timestamp(value: str | None) -> tuple[str | None, str | None]:
+    if not value:
+        return None, None
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None, None
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    utc_value = timestamp.astimezone(timezone.utc)
+    ist_value = timestamp.astimezone(_INDIA_TIMEZONE)
+    return (
+        utc_value.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        ist_value.strftime("%Y-%m-%d %H:%M:%S IST"),
+    )
+
+
+def cloud_plus5_dashboard_data(
+    cache_dir: str | Path | None = None,
+) -> dict | None:
+    from .github_plus5_store import read_cloud_plus5_metrics
+    from .github_research_store import (
+        list_imported_snapshots,
+        verify_snapshot,
+    )
+
+    root = Path(
+        cache_dir
+        or os.getenv(
+            "CRYPTO_SHORT_BOT_GITHUB_SNAPSHOT_DIR",
+            Path.home() / ".crypto-short-bot" / "github-research",
+        )
+    ).expanduser().resolve()
+    sync_path = root / "latest_cloud_plus5_sync.json"
+    sync_metadata = {}
+    if sync_path.is_file():
+        try:
+            sync_metadata = json.loads(sync_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            sync_metadata = {}
+    snapshot_id = sync_metadata.get("snapshot_id")
+    snapshot_directory = root / str(snapshot_id) if snapshot_id else None
+    if snapshot_directory and snapshot_directory.is_dir():
+        try:
+            manifest = verify_snapshot(snapshot_directory)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            manifest = None
+        if manifest and manifest.get("plus5_database"):
+            snapshot = {
+                "snapshot_id": manifest["snapshot_id"],
+                "plus5_path": snapshot_directory / "strategy_plus5_cloud.db",
+                "manifest": manifest,
+            }
+        else:
+            snapshot = None
+    else:
+        snapshot = None
+    if snapshot is None:
+        snapshots = [
+            item
+            for item in list_imported_snapshots(root)
+            if item.get("plus5_path") is not None
+        ]
+        if not snapshots:
+            return None
+        snapshot = snapshots[0]
+        manifest = snapshot["manifest"]
+    sync_timestamp = sync_metadata.get("synced_at") if (
+        sync_metadata.get("snapshot_id") == snapshot["snapshot_id"]
+    ) else None
+    snapshot_utc, snapshot_ist = _format_cloud_timestamp(
+        str(manifest.get("created_at") or "")
+    )
+    sync_utc, sync_ist = _format_cloud_timestamp(sync_timestamp)
+    return {
+        "snapshot_id": snapshot["snapshot_id"],
+        "snapshot_at_utc": snapshot_utc,
+        "snapshot_at_ist": snapshot_ist,
+        "synced_at_utc": sync_utc,
+        "synced_at_ist": sync_ist,
+        "metrics": read_cloud_plus5_metrics(snapshot["plus5_path"]),
+    }
 
 
 def _read_only_database(path: str | Path) -> sqlite3.Connection | None:

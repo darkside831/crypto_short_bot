@@ -629,6 +629,11 @@ def read_cloud_plus5_metrics(path: str | Path) -> dict[str, Any]:
                 "SELECT COUNT(*) FROM cloud_plus5_positions"
             ).fetchone()[0]
         )
+        reserved_margin = float(
+            connection.execute(
+                "SELECT COALESCE(SUM(margin),0) FROM cloud_plus5_positions"
+            ).fetchone()[0]
+        )
         signal_count = int(
             connection.execute(
                 "SELECT COUNT(*) FROM cloud_plus5_signals"
@@ -661,6 +666,10 @@ def read_cloud_plus5_metrics(path: str | Path) -> dict[str, Any]:
             "maximum_drawdown_pct": float(account[2]),
             "active_capital": float(account[0]),
             "saved_profits": float(account[1]),
+            "reserved_margin": reserved_margin,
+            "total_equity": (
+                float(account[0]) + float(account[1]) + reserved_margin
+            ),
             "position_count": position_count,
             "signals_observed": signal_count,
             "last_scan_at": (scan[0] if scan else (last_scan[0] if last_scan else None)),

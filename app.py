@@ -56,4 +56,9 @@ pages = [
 
 page = st.navigation(pages, position="top")
 st.title(page.title, icon=page.icon, anchor=False)
+if page.url_path in {"home", "strategies"}:
+    st.caption(
+        "GitHub Cloud Plus5 · isolated 2× paper simulation · "
+        "live trading disabled."
+    )
 page.run()

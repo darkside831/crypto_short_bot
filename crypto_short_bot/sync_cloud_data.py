@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import uuid
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .storage import DATABASE_NAMES, OPTIONAL_DATABASE_NAMES
@@ -26,6 +27,7 @@ _LOCAL_SECRET_NAMES = (
     "LIVE_TRADING_ACTIVATED",
     "CONTROLLED_LIVE_AUTH_TOKEN",
 )
+DEFAULT_GITHUB_REPOSITORY = "darkside831/crypto_short_bot"
 
 
 def _ssh_environment() -> dict[str, str]:
@@ -213,6 +215,23 @@ def sync_github_plus5_snapshot(
     database_path = imported / "strategy_plus5_cloud.db"
     if manifest.get("plus5_database", {}).get("file") != database_path.name:
         raise ValueError("verified snapshot does not identify the Plus5 database")
+    cache_root = database_path.parent.parent
+    sync_marker = cache_root / "latest_cloud_plus5_sync.json"
+    temporary_marker = sync_marker.with_suffix(".json.tmp")
+    temporary_marker.write_text(
+        json.dumps(
+            {
+                "snapshot_id": manifest["snapshot_id"],
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+                "repository": repository,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    temporary_marker.chmod(0o600)
+    os.replace(temporary_marker, sync_marker)
     return database_path
 
 

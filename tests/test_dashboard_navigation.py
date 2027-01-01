@@ -61,9 +61,11 @@ def test_market_research_requires_explicit_live_toggle():
     assert 'Enable live market research' in source
 
 
-def test_strategies_page_imports_shadow_and_aggressive_portfolios():
+def test_disabled_experiments_are_kept_in_the_advanced_expander():
     source = (
         PROJECT / "app_pages" / "strategies.py"
     ).read_text(encoding="utf-8")
-    assert "SHADOW_DATABASES" in source
+    assert 'Advanced / Disabled Experiments' in source
+    assert "SHADOW_STRATEGIES" in source
     assert "AGGRESSIVE_PAPER_STRATEGY" in source
+    assert "HIGH_FREQUENCY_STRATEGY" in source
