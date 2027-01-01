@@ -25,6 +25,7 @@ from crypto_short_bot.github_plus5_store import (
     initialize_cloud_database,
     open_cloud_plus5_position,
     process_completed_position_candles,
+    read_cloud_plus5_metrics,
 )
 from crypto_short_bot.dashboard_data import cloud_plus5_dashboard_data
 from crypto_short_bot.github_research_worker import (
@@ -286,6 +287,65 @@ def test_github_plus5_import_stays_separate_from_local_portfolio(
     assert dashboard_data["snapshot_at_utc"].endswith("UTC")
     assert dashboard_data["snapshot_at_ist"].endswith("IST")
     assert dashboard_data["synced_at_utc"].endswith("UTC")
+
+
+def test_cloud_plus5_metrics_summarize_recent_candidate_rejections(tmp_path):
+    database_path = tmp_path / PLUS5_DATABASE_NAME
+    config = load_frozen_config(FROZEN_CONFIG)["plus5_strategy_freeze"]
+    connection = initialize_cloud_database(
+        database_path,
+        config_hash=config["config_hash"],
+        parameters=config["parameters"],
+    )
+    connection.executemany(
+        "INSERT INTO cloud_plus5_signals "
+        "(symbol,source_candle_ms,observed_at,score,eligible,decision,position_id) "
+        "VALUES(?,?,?, ?,0,?,NULL)",
+        [
+            (
+                "BTC/USDT:USDT",
+                1,
+                "2027-01-01T00:00:00+00:00",
+                70,
+                "Bitcoin 1-hour trend is not bearish; score below minimum 80",
+            ),
+            (
+                "ETH/USDT:USDT",
+                2,
+                "2027-01-01T00:15:00+00:00",
+                65,
+                "15-minute RSI is outside the 38-65 strategy band; "
+                "score below minimum 80",
+            ),
+            (
+                "SOL/USDT:USDT",
+                3,
+                "2027-01-01T00:30:00+00:00",
+                75,
+                "score below minimum 80",
+            ),
+            (
+                "XRP/USDT:USDT",
+                4,
+                "2027-01-01T00:45:00+00:00",
+                70,
+                "Bitcoin market context is not bearish",
+            ),
+        ],
+    )
+    connection.commit()
+    connection.close()
+
+    metrics = read_cloud_plus5_metrics(database_path)
+
+    assert metrics["signals_observed"] == 4
+    assert metrics["recent_rejections_sampled"] == 4
+    assert metrics["recent_rejection_reasons"] == [
+        {"reason": "BTC 1H bearish trend filter", "count": 1},
+        {"reason": "BTC bearish market-context filter", "count": 1},
+        {"reason": "15m RSI outside 38-65", "count": 1},
+        {"reason": "Score below 80", "count": 3},
+    ]
 
 
 def test_bounded_plus5_worker_opens_only_qualified_bearish_candidate(

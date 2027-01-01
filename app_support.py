@@ -67,8 +67,9 @@ def render_cloud_plus5_card() -> dict | None:
         with st.container(border=True):
             st.caption(
                 "No verified cloud snapshot is cached yet. Sync downloads "
-                f"research-state from {DEFAULT_GITHUB_REPOSITORY}; GitHub CLI "
-                "authentication is required for this private repository."
+                f"research-state from {DEFAULT_GITHUB_REPOSITORY}. Git uses "
+                "its configured credentials; the HTTPS fallback uses "
+                "GH_TOKEN or GITHUB_TOKEN for private access."
             )
         return None
 
@@ -119,6 +120,23 @@ def render_cloud_plus5_card() -> dict | None:
                 metrics["signals_observed"],
                 border=True,
             )
+        st.caption(
+            f"Latest scan: {metrics['observations']} candidates observed · "
+            f"{metrics['entries_rejected']} skipped · "
+            f"{metrics['entries_approved']} entries approved."
+        )
+        if metrics["recent_rejection_reasons"]:
+            breakdown = " · ".join(
+                f"{item['reason']} ({item['count']})"
+                for item in metrics["recent_rejection_reasons"]
+            )
+            st.caption(
+                "Recent skip reasons "
+                f"(latest {metrics['recent_rejections_sampled']} rejected "
+                f"signals): {breakdown}"
+            )
+        else:
+            st.caption("No rejected candidate signals have been recorded.")
         if metrics["last_error"]:
             with st.expander("Latest cloud run details"):
                 st.write(metrics["last_error"])

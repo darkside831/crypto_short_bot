@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,27 @@ PLUS5_DATABASE_NAME = "strategy_plus5_cloud.db"
 BAR_MILLISECONDS = 15 * 60 * 1000
 INITIAL_CAPITAL_USD = 8.0
 MAXIMUM_CAPITAL_USD = 10.0
+RECENT_REJECTION_SAMPLE_SIZE = 100
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _rejection_label(reason: str) -> str:
+    lowered = reason.lower()
+    if "bitcoin 1-hour trend is not bearish" in lowered:
+        return "BTC 1H bearish trend filter"
+    if "bitcoin market context is not bearish" in lowered:
+        return "BTC bearish market-context filter"
+    rsi_prefix = "15-minute rsi is outside the "
+    if lowered.startswith(rsi_prefix):
+        band = reason[len(rsi_prefix):].removesuffix(" strategy band")
+        return f"15m RSI outside {band}"
+    score_prefix = "score below minimum "
+    if lowered.startswith(score_prefix):
+        return f"Score below {reason[len(score_prefix):]}"
+    return reason
 
 
 def initialize_cloud_database(
@@ -639,6 +657,39 @@ def read_cloud_plus5_metrics(path: str | Path) -> dict[str, Any]:
                 "SELECT COUNT(*) FROM cloud_plus5_signals"
             ).fetchone()[0]
         )
+        recent_rejections = connection.execute(
+            "SELECT decision FROM cloud_plus5_signals "
+            "WHERE eligible=0 AND decision!='' "
+            "ORDER BY observed_at DESC,source_candle_ms DESC "
+            "LIMIT ?",
+            (RECENT_REJECTION_SAMPLE_SIZE,),
+        ).fetchall()
+        rejection_counts: Counter[str] = Counter()
+        for row in recent_rejections:
+            for reason in str(row[0]).split(";"):
+                cleaned = reason.strip()
+                if cleaned:
+                    rejection_counts[_rejection_label(cleaned)] += 1
+        primary_filter_reasons = (
+            "BTC 1H bearish trend filter",
+            "BTC bearish market-context filter",
+            "15m RSI outside 38-65",
+            "Score below 80",
+        )
+        recent_rejection_summary = [
+            {"reason": reason, "count": rejection_counts.pop(reason, 0)}
+            for reason in primary_filter_reasons
+        ]
+        recent_rejection_summary.extend(
+            {
+                "reason": reason,
+                "count": count,
+            }
+            for reason, count in sorted(
+                rejection_counts.items(),
+                key=lambda item: (-item[1], item[0]),
+            )[:2]
+        )
         scan = connection.execute(
             "SELECT observed_at,status,observations,entries_approved,"
             "entries_rejected,error FROM cloud_plus5_scan_runs "
@@ -672,6 +723,8 @@ def read_cloud_plus5_metrics(path: str | Path) -> dict[str, Any]:
             ),
             "position_count": position_count,
             "signals_observed": signal_count,
+            "recent_rejections_sampled": len(recent_rejections),
+            "recent_rejection_reasons": recent_rejection_summary,
             "last_scan_at": (scan[0] if scan else (last_scan[0] if last_scan else None)),
             "last_scan_status": scan[1] if scan else "NOT RUN",
             "observations": int(scan[2]) if scan else 0,
