@@ -520,5 +520,9 @@ def test_workflow_is_scheduled_and_does_not_configure_exchange_secrets():
     assert "actions: write" in workflow
     assert "github_plus5_worker" in workflow
     assert "strategy_plus5_cloud.db" in workflow
+    assert "git cat-file -e FETCH_HEAD:market_pressure.db" in workflow
+    assert "git cat-file -e FETCH_HEAD:snapshot_manifest.json" in workflow
+    assert "git cat-file -e FETCH_HEAD:frozen_config.json" in workflow
+    assert "starting a separate research database" in workflow
     assert "*.db" in gitignore
     assert "config.json" in gitignore
