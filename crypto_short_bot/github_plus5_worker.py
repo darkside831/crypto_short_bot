@@ -24,6 +24,7 @@ from .github_plus5_store import (
     read_cloud_plus5_metrics,
     record_scan,
     verify_cloud_database,
+    reconcile_cloud_plus5_capital,
 )
 from .github_research_worker import load_frozen_config
 from .main import scan_strategies_and_experiment_once
@@ -172,6 +173,7 @@ def run_once(
         "errors": [],
         "live_trading_activated": False,
         "funding_accounting": "unavailable; excluded from reported net P&L",
+        "capital_reconciliation": None,
     }
     run_recorded = False
     try:
@@ -290,6 +292,12 @@ def run_once(
 
         if os.environ.get(_LIVE_ACTIVATION_ENV) != "0":
             raise RuntimeError("live-trading guard was changed during the run")
+        reconciliation = reconcile_cloud_plus5_capital(
+            connection,
+            initial_capital=parameters["starting_active_capital"],
+            maximum_capital=parameters["maximum_capital"],
+        )
+        summary["capital_reconciliation"] = reconciliation
         summary["state"] = (
             "CONNECTED" if not summary["errors"] else "PARTIAL"
         )

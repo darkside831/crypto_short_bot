@@ -175,35 +175,45 @@ def import_latest_snapshot(
     root.mkdir(parents=True, exist_ok=True)
     staging = root / f".import-{uuid.uuid4().hex}"
     try:
-        try:
-            result = subprocess.run(
-                [
-                    gh_executable,
-                    "repo",
-                    "clone",
-                    repository,
-                    str(staging),
-                    "--",
-                    "--branch",
-                    "research-state",
-                    "--depth",
-                    "1",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=300,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(
-                "GitHub CLI was unavailable or the snapshot download timed out"
-            ) from exc
-        if result.returncode:
-            detail = result.stderr.strip() or result.stdout.strip()
-            raise RuntimeError(
-                "Could not download private research state with GitHub CLI. "
-                + (detail or f"gh exited {result.returncode}")
-            )
+        result = None
+        for attempt in range(1, 4):
+            if staging.exists():
+                shutil.rmtree(staging)
+            try:
+                result = subprocess.run(
+                    [
+                        gh_executable,
+                        "repo",
+                        "clone",
+                        repository,
+                        str(staging),
+                        "--",
+                        "--branch",
+                        "research-state",
+                        "--depth",
+                        "1",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if attempt == 3:
+                    raise RuntimeError(
+                        "GitHub CLI was unavailable or the snapshot download "
+                        "timed out after 3 attempts"
+                    ) from exc
+            else:
+                if result.returncode == 0:
+                    break
+                detail = result.stderr.strip() or result.stdout.strip()
+                if attempt == 3:
+                    raise RuntimeError(
+                        "Could not download private research state with GitHub CLI "
+                        "after 3 attempts. "
+                        + (detail or f"gh exited {result.returncode}")
+                    )
         manifest = verify_snapshot(staging)
         if require_plus5 and not manifest.get("plus5_database"):
             raise ValueError(

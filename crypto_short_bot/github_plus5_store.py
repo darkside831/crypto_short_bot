@@ -12,6 +12,8 @@ from .storage import connect_database, connect_read_only_database
 
 PLUS5_DATABASE_NAME = "strategy_plus5_cloud.db"
 BAR_MILLISECONDS = 15 * 60 * 1000
+INITIAL_CAPITAL_USD = 8.0
+MAXIMUM_CAPITAL_USD = 10.0
 
 
 def _utc_now() -> str:
@@ -130,6 +132,32 @@ def initialize_cloud_database(
         "VALUES(1,8.0,0.0,8.0,0.0,?)",
         (_utc_now(),),
     )
+    realized_net_pnl = float(
+        connection.execute(
+            "SELECT COALESCE(SUM(net_pnl),0) FROM cloud_plus5_trades"
+        ).fetchone()[0]
+    )
+    open_margin = float(
+        connection.execute(
+            "SELECT COALESCE(SUM(margin),0) FROM cloud_plus5_positions"
+        ).fetchone()[0]
+    )
+    available = INITIAL_CAPITAL_USD + realized_net_pnl - open_margin
+    if available >= MAXIMUM_CAPITAL_USD:
+        active = MAXIMUM_CAPITAL_USD
+        saved = max(0.0, available - MAXIMUM_CAPITAL_USD)
+    else:
+        active = max(0.0, available)
+        saved = 0.0
+    account = connection.execute(
+        "SELECT peak_equity,maximum_drawdown_pct FROM cloud_plus5_account WHERE id=1"
+    ).fetchone()
+    peak = max(float(account[0]), INITIAL_CAPITAL_USD + realized_net_pnl)
+    connection.execute(
+        "UPDATE cloud_plus5_account SET active_capital=?,saved_profits=?,"
+        "peak_equity=?,updated_at=? WHERE id=1",
+        (active, saved, peak, _utc_now()),
+    )
     connection.commit()
     return connection
 
@@ -168,6 +196,58 @@ def verify_cloud_database(
         raise ValueError("cloud Plus5 database is unreadable") from exc
     finally:
         connection.close()
+
+
+def reconcile_cloud_plus5_capital(
+    connection: sqlite3.Connection,
+    *,
+    initial_capital: float = INITIAL_CAPITAL_USD,
+    maximum_capital: float = MAXIMUM_CAPITAL_USD,
+    tolerance: float = 1e-6,
+) -> dict[str, float]:
+    account = connection.execute(
+        "SELECT active_capital,saved_profits FROM cloud_plus5_account WHERE id=1"
+    ).fetchone()
+    if not account:
+        raise ValueError("cloud Plus5 account row is missing")
+    active = float(account[0])
+    saved = float(account[1])
+    open_margin = float(
+        connection.execute(
+            "SELECT COALESCE(SUM(margin),0) FROM cloud_plus5_positions"
+        ).fetchone()[0]
+    )
+    realized_net_pnl = float(
+        connection.execute(
+            "SELECT COALESCE(SUM(net_pnl),0) FROM cloud_plus5_trades"
+        ).fetchone()[0]
+    )
+    available = active
+    reconciled_equity = active + saved + open_margin
+    expected_equity = float(initial_capital) + realized_net_pnl
+    drift = reconciled_equity - expected_equity
+    if abs(drift) > tolerance:
+        raise RuntimeError(
+            "cloud Plus5 capital reconciliation failed: "
+            f"available={active:.10f}, saved={saved:.10f}, "
+            f"open_margin={open_margin:.10f}, "
+            f"initial={initial_capital:.10f}, realized={realized_net_pnl:.10f}, "
+            f"drift={drift:.10f}"
+        )
+    if reconciled_equity > float(maximum_capital) + tolerance:
+        raise RuntimeError(
+            "cloud Plus5 capital exceeds the frozen maximum: "
+            f"equity={reconciled_equity:.10f}, maximum={maximum_capital:.10f}"
+        )
+    return {
+        "initial_capital": float(initial_capital),
+        "realized_net_pnl": realized_net_pnl,
+        "open_margin": open_margin,
+        "available_capital": available,
+        "saved_profits": saved,
+        "total_equity": reconciled_equity,
+        "drift": drift,
+    }
 
 
 def evaluate_completed_candle_exit(
@@ -280,19 +360,11 @@ def _close_at_bar(
         "WHERE utc_date=?",
         (net_pnl, utc_date),
     )
-    if net_pnl >= 0:
-        profit_to_allocate = min(
-            net_pnl,
-            max(0.0, maximum_capital - active - saved),
-        )
-        active_increase = min(
-            profit_to_allocate * 0.5,
-            max(0.0, maximum_capital - active),
-        )
-        active += active_increase
-        saved += profit_to_allocate - active_increase
-    else:
-        active = max(0.0, active + net_pnl)
+    active = max(0.0, active + margin + net_pnl)
+    total_equity = active + saved
+    if total_equity > float(maximum_capital):
+        saved += total_equity - float(maximum_capital)
+        active = float(maximum_capital)
     equity = active + saved
     peak = max(peak, equity)
     drawdown = (peak - equity) / peak * 100.0 if peak > 0 else 0.0
@@ -468,6 +540,11 @@ def open_cloud_plus5_position(
             take_profit_price,
             source_signals,
         ),
+    )
+    connection.execute(
+        "UPDATE cloud_plus5_account "
+        "SET active_capital=?,updated_at=? WHERE id=1",
+        (max(0.0, active_capital - margin), _utc_now()),
     )
     connection.execute(
         "INSERT INTO cloud_plus5_signals "
