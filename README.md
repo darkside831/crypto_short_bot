@@ -421,3 +421,5 @@ confirmed.
 
 No post-fill-only entry is considered safe. If attached stop support is rejected or
 unverified, the bot closes the SHORT immediately and disables further entry attempts.
+#   c r y p t o - s h o r t - b o t  
+ 
