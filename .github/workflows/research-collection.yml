@@ -53,7 +53,19 @@ jobs:
           branch_status=$?
           set -e
           if [ "$branch_status" -eq 0 ]; then
-            git fetch --depth=1 origin refs/heads/research-state:refs/remotes/origin/research-state
+            fetch_ok=false
+            for attempt in 1 2 3; do
+              if git fetch --prune --depth=1 origin \
+                refs/heads/research-state:refs/remotes/origin/research-state; then
+                fetch_ok=true
+                break
+              fi
+              echo "Transient research-state fetch failure (attempt $attempt/3); retrying..."
+              sleep 5
+            done
+            if [ "$fetch_ok" != true ]; then
+              echo "Could not restore research-state after retries; starting a separate research database."
+            else
             if git cat-file -e FETCH_HEAD:market_pressure.db 2>/dev/null &&
                git cat-file -e FETCH_HEAD:snapshot_manifest.json 2>/dev/null &&
                git cat-file -e FETCH_HEAD:frozen_config.json 2>/dev/null; then
@@ -84,6 +96,7 @@ jobs:
             else
               echo "The existing research-state branch has no complete research snapshot; starting a separate research database."
             fi
+            fi
           elif [ "$branch_status" -eq 2 ]; then
             echo "No research-state branch exists; starting a separate research database."
           else
@@ -99,9 +112,16 @@ jobs:
           CRYPTO_SHORT_BOT_DATA_DIR: ${{ runner.temp }}/crypto-short-bot-data
           LIVE_TRADING_ACTIVATED: "0"
         run: |
-          python -m crypto_short_bot.github_research_worker \
-            --data-dir "$CRYPTO_SHORT_BOT_DATA_DIR" \
-            --frozen-config deploy/github/frozen_config.json
+          for attempt in 1 2 3; do
+            if python -m crypto_short_bot.github_research_worker \
+              --data-dir "$CRYPTO_SHORT_BOT_DATA_DIR" \
+              --frozen-config deploy/github/frozen_config.json; then
+              exit 0
+            fi
+            echo "Transient market-pressure collection failure (attempt $attempt/3); retrying..."
+            sleep 5
+          done
+          exit 1
 
       - name: Run one bounded Plus5 cloud paper scan
         id: plus5
@@ -111,9 +131,16 @@ jobs:
           CRYPTO_SHORT_BOT_DATA_DIR: ${{ runner.temp }}/crypto-short-bot-data
           LIVE_TRADING_ACTIVATED: "0"
         run: |
-          python -m crypto_short_bot.github_plus5_worker \
-            --data-dir "$CRYPTO_SHORT_BOT_DATA_DIR" \
-            --frozen-config deploy/github/frozen_config.json
+          for attempt in 1 2 3; do
+            if python -m crypto_short_bot.github_plus5_worker \
+              --data-dir "$CRYPTO_SHORT_BOT_DATA_DIR" \
+              --frozen-config deploy/github/frozen_config.json; then
+              exit 0
+            fi
+            echo "Transient Plus5 worker/BingX failure (attempt $attempt/3); retrying..."
+            sleep 5
+          done
+          exit 1
 
       - name: Persist verified research snapshot
         if: always() && steps.budget.outputs.continue == 'true'
@@ -131,27 +158,56 @@ jobs:
           python -c "from crypto_short_bot.github_research_store import verify_snapshot; verify_snapshot('$CRYPTO_SHORT_BOT_DATA_DIR')"
 
           publish_dir="$RUNNER_TEMP/research-state-publish"
+          rm -rf "$publish_dir"
+          git fetch --prune origin
           if git show-ref --verify --quiet refs/remotes/origin/research-state; then
-            git worktree add -B research-state "$publish_dir" origin/research-state
+            git worktree add --detach "$publish_dir" origin/research-state
+            branch_exists=true
           else
-            git worktree add --orphan research-state "$publish_dir"
+            git worktree add --orphan "$publish_dir"
+            branch_exists=false
           fi
-          cp "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" "$publish_dir/market_pressure.db"
-          if [ -f "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db" ]; then
-            cp "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db" \
-              "$publish_dir/strategy_plus5_cloud.db"
-          fi
-          cp "$CRYPTO_SHORT_BOT_DATA_DIR/snapshot_manifest.json" "$publish_dir/snapshot_manifest.json"
-          cp "$CRYPTO_SHORT_BOT_DATA_DIR/frozen_config.json" "$publish_dir/frozen_config.json"
+
           git -C "$publish_dir" config user.name "github-actions[bot]"
           git -C "$publish_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C "$publish_dir" add -- market_pressure.db snapshot_manifest.json frozen_config.json
-          if [ -f "$publish_dir/strategy_plus5_cloud.db" ]; then
-            git -C "$publish_dir" add -- strategy_plus5_cloud.db
-          fi
-          if ! git -C "$publish_dir" diff --cached --quiet; then
+
+          pushed=false
+          for attempt in 1 2 3; do
+            if [ "$branch_exists" = true ]; then
+              git -C "$publish_dir" fetch origin research-state
+              git -C "$publish_dir" reset --hard FETCH_HEAD
+            fi
+            cp "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" "$publish_dir/market_pressure.db"
+            if [ -f "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db" ]; then
+              cp "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db" \
+                "$publish_dir/strategy_plus5_cloud.db"
+            else
+              rm -f "$publish_dir/strategy_plus5_cloud.db"
+            fi
+            cp "$CRYPTO_SHORT_BOT_DATA_DIR/snapshot_manifest.json" "$publish_dir/snapshot_manifest.json"
+            cp "$CRYPTO_SHORT_BOT_DATA_DIR/frozen_config.json" "$publish_dir/frozen_config.json"
+            git -C "$publish_dir" add -- market_pressure.db snapshot_manifest.json frozen_config.json
+            if [ -f "$publish_dir/strategy_plus5_cloud.db" ]; then
+              git -C "$publish_dir" add -- strategy_plus5_cloud.db
+            fi
+            if git -C "$publish_dir" diff --cached --quiet; then
+              echo "research-state already contains the verified snapshot files."
+              pushed=true
+              break
+            fi
             git -C "$publish_dir" commit -m "Update public research and Plus5 snapshots"
-            git -C "$publish_dir" push origin research-state
+            if git -C "$publish_dir" push origin HEAD:research-state; then
+              pushed=true
+              break
+            fi
+            echo "Transient research-state push conflict (attempt $attempt/3); refreshing and rebuilding..."
+            sleep 5
+            git fetch --prune origin refs/heads/research-state:refs/remotes/origin/research-state 2>/dev/null || true
+            branch_exists=true
+          done
+          if [ "$pushed" != true ]; then
+            echo "::error::Could not push the verified snapshot after 3 non-fast-forward retries."
+            exit 1
           fi
 
       - name: Report collection failure
