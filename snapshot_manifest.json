@@ -3,14 +3,14 @@
     "errors": [],
     "failed_recoveries": 0,
     "observations": 6,
-    "recovered_outcomes": 0,
+    "recovered_outcomes": 18,
     "state": "CONNECTED"
   },
-  "created_at": "2027-01-01T05:03:58.636042+00:00",
+  "created_at": "2027-01-01T05:47:24.855218+00:00",
   "database": {
     "file": "market_pressure.db",
-    "sha256": "dcdb4ad5774cf1791b35a8dd8cbf1017b38d47c003937949d347305b50db2ee7",
-    "size_bytes": 90112
+    "sha256": "84df1f3e5e0995aed285bd747c2ce0511f898073353e11146111987431942824",
+    "size_bytes": 131072
   },
   "hypothesis_freeze": {
     "config_hash": "040d3fe29ecc5c047f8c74582dce7cd97402d79e25a13a06ea51ea513ef41d7d",
@@ -34,10 +34,19 @@
   "plus5_database": {
     "config_hash": "bb7d35ebdd05df0816323207603db6f908d7ecff118a974d4e9e6a35dc51c6da",
     "file": "strategy_plus5_cloud.db",
-    "sha256": "58cf75e70f86c440cf8ff1bde88d826b6e0aba2dc902ebf94ca1cc559334b5bb",
-    "size_bytes": 69632
+    "sha256": "8575a5df3001f3e372d11489112ab584a96594d823f9db17a9a86c5f28e9286e",
+    "size_bytes": 73728
   },
   "plus5_simulation": {
+    "capital_reconciliation": {
+      "available_capital": 8.0,
+      "drift": 0.0,
+      "initial_capital": 8.0,
+      "open_margin": 0.0,
+      "realized_net_pnl": 0.0,
+      "saved_profits": 0.0,
+      "total_equity": 8.0
+    },
     "entries_approved": 0,
     "entries_rejected": 20,
     "errors": [],
@@ -54,6 +63,6 @@
     "frozen_at_ms": 1798738836000,
     "name": "PLUS5_BEARISH_CONTINUATION_2X"
   },
-  "snapshot_id": "research-20270101T050358Z-70659da6",
+  "snapshot_id": "research-20270101T054724Z-d1cbe8cd",
   "source": "BingX public market data"
 }
