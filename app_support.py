@@ -3,14 +3,20 @@ import os
 import streamlit as st
 
 from crypto_short_bot.config import load_config
-from crypto_short_bot.dashboard_data import cloud_plus5_dashboard_data
 from crypto_short_bot.history import TradeHistory
 from crypto_short_bot.paper_broker import PaperBroker
 from crypto_short_bot.risk import RiskManager
 from crypto_short_bot.runtime_state import RuntimeState
-from crypto_short_bot.sync_cloud_data import (
-    DEFAULT_GITHUB_REPOSITORY,
-    sync_github_plus5_snapshot,
+
+
+__all__ = (
+    "BROKER",
+    "CONFIG",
+    "HISTORY",
+    "RISK",
+    "RUNTIME",
+    "live_activation_enabled",
+    "render_cloud_plus5_card",
 )
 
 
@@ -30,6 +36,12 @@ def live_activation_enabled() -> bool:
 
 
 def render_cloud_plus5_card() -> dict | None:
+    from crypto_short_bot.dashboard_data import cloud_plus5_dashboard_data
+    from crypto_short_bot.sync_cloud_data import (
+        DEFAULT_GITHUB_REPOSITORY,
+        sync_github_plus5_snapshot,
+    )
+
     st.subheader("GitHub Cloud Plus5 · 2× +5% Net ROI")
     if st.button(
         "Sync Cloud Plus5 from GitHub",
