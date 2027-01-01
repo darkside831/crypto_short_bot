@@ -1,0 +1,63 @@
+{
+  "exchange": "bingx",
+  "minimum_entry_score": 75,
+  "paper_slippage_bps": 5.0,
+  "paper_taker_fee_rate": 0.0005,
+  "hypothesis_freeze": {
+    "name": "HIGH_RVOL_FALLING_5M",
+    "hypothesis": "Unusually high relative volume during a confirmed 5-minute price decline predicts further declines over 5 and 15 minutes",
+    "definition": {
+      "falling_price_label": "FALLING PRICE",
+      "high_rvol_label": "HIGH VOLUME",
+      "hypothesis": "Unusually high relative volume during a confirmed 5-minute price decline predicts further declines over 5 and 15 minutes",
+      "minimum_completed_candles": 21,
+      "name": "HIGH_RVOL_FALLING_5M",
+      "price_confirmation": "current 5m candle close is lower than its open",
+      "required_label": "HIGH VOLUME + FALLING PRICE",
+      "rvol_comparison": "current completed 5m candle volume divided by mean of the prior 20 completed 5m candle volumes",
+      "rvol_threshold": 1.5,
+      "timeframe": "5m"
+    },
+    "config_hash": "040d3fe29ecc5c047f8c74582dce7cd97402d79e25a13a06ea51ea513ef41d7d",
+    "frozen_at": "2026-12-25T07:52:38.930000+00:00",
+    "frozen_at_ms": 1798185158930
+  },
+  "plus5_strategy_freeze": {
+    "name": "PLUS5_BEARISH_CONTINUATION_2X",
+    "parameters": {
+      "strategy": "BEARISH_CONTINUATION",
+      "top_losers_enabled": false,
+      "require_btc_1h_close_below_ema21": true,
+      "rsi_timeframe": "15m",
+      "minimum_15m_rsi": 38.0,
+      "maximum_15m_rsi": 65.0,
+      "leverage": 2,
+      "exit_mode": "fixed",
+      "gross_take_profit_roi_pct": 6.0,
+      "gross_stop_loss_roi_pct": 6.0,
+      "trailing_stop_enabled": false,
+      "minimum_entry_score": 80.0,
+      "starting_active_capital": 8.0,
+      "maximum_capital": 10.0,
+      "max_positions": 10,
+      "max_position_margin_pct": 8.0,
+      "max_portfolio_margin_pct": 80.0,
+      "daily_loss_limit_pct": 10.0,
+      "paper_taker_fee_rate": 0.0005,
+      "paper_slippage_bps": 5.0,
+      "weights": {
+        "trend": 25,
+        "pullback": 20,
+        "price_action": 20,
+        "macd": 15,
+        "rsi": 10,
+        "volume": 10
+      },
+      "scan_universe_size": 20,
+      "scan_interval_minutes": 15
+    },
+    "config_hash": "bb7d35ebdd05df0816323207603db6f908d7ecff118a974d4e9e6a35dc51c6da",
+    "frozen_at": "2026-12-31T17:40:36.000000+00:00",
+    "frozen_at_ms": 1798738836000
+  }
+}
