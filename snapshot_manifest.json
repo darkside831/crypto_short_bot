@@ -3,14 +3,14 @@
     "errors": [],
     "failed_recoveries": 0,
     "observations": 6,
-    "recovered_outcomes": 42,
+    "recovered_outcomes": 30,
     "state": "CONNECTED"
   },
-  "created_at": "2027-01-01T13:17:05.751790+00:00",
+  "created_at": "2027-01-01T20:56:50.947045+00:00",
   "database": {
     "file": "market_pressure.db",
-    "sha256": "253ca053469022189735ded4fd81a7bcb259a170696a6fb89dc94b41e4c6a62f",
-    "size_bytes": 180224
+    "sha256": "2dd6f8a86517bf9a9e90f7919c046c0609d49b48f49e9a7d6615bc8063a8c52d",
+    "size_bytes": 221184
   },
   "hypothesis_freeze": {
     "config_hash": "040d3fe29ecc5c047f8c74582dce7cd97402d79e25a13a06ea51ea513ef41d7d",
@@ -34,8 +34,8 @@
   "plus5_database": {
     "config_hash": "bb7d35ebdd05df0816323207603db6f908d7ecff118a974d4e9e6a35dc51c6da",
     "file": "strategy_plus5_cloud.db",
-    "sha256": "9ddf131488b4a9c16c0f5c15a910d132f60fff16d46c778be7412d02d492739a",
-    "size_bytes": 86016
+    "sha256": "1d35876df17c97194fe35f230000f8d8fdec9a0e0efb4cf01cbbee51c84bf7d7",
+    "size_bytes": 90112
   },
   "plus5_simulation": {
     "capital_reconciliation": {
@@ -63,6 +63,6 @@
     "frozen_at_ms": 1798738836000,
     "name": "PLUS5_BEARISH_CONTINUATION_2X"
   },
-  "snapshot_id": "research-20270101T131705Z-107629a9",
+  "snapshot_id": "research-20270101T205650Z-6bdbba55",
   "source": "BingX public market data"
 }
