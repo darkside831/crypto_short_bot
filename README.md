@@ -59,6 +59,14 @@ stopped without changing risk state, trade history, or positions. Risk lockouts
 block executable entries but do not prevent successful market scans or
 research-only signal recording.
 
+Operational SQLite connections use WAL mode, a 30-second busy timeout, and
+thread-safe access for shared paper-broker state. If a symbol is confirmed
+missing from a freshly fetched BingX market list, its paper position is moved
+to an audit record with the last saved mark; it is not counted as a completed
+trade and no P&L or costs are invented. This releases the paper position
+without changing balance or risk history. Cached market metadata alone is not
+accepted as confirmation that a symbol is unavailable.
+
 Paper position stops are checked by a dedicated monitor thread at the configured
 `position_monitor_interval_seconds`, independently of the market scan interval.
 The stop trigger is persisted before simulated execution. A configurable
@@ -163,6 +171,17 @@ account only. High-frequency, A/B shadow, and E/F/G research portfolios remain
 available but are disabled by default in `config.json`. Enable them explicitly
 only when those independent observations are needed. The Market Research page
 also keeps its live collector off until the user enables it.
+
+### +5% net-ROI forward portfolio
+
+The paper engine can run an isolated `+5% NET ROI` portfolio using the
+backtest-selected 2x Bearish Continuation variant. It requires a bearish BTC
+1-hour close below EMA-21 and a 15-minute RSI in the 38–65 band, then uses
+fixed +6%/-6% gross-ROI exits with no trailing stop. Its positions, risk state,
+and trade history are stored separately in `strategy_plus5_forward.db`;
+`plus5_net_roi_forward` in `config.json` controls the experiment. Historical
+funding rates are not present in the cached candle data, so backtest net
+returns exclude funding.
 
 ### Aggressive paper experiment
 

@@ -14,7 +14,8 @@ from .history import TradeHistory
 from .paper_monitor import estimate_paper_costs
 from .risk import RiskManager
 from .runtime_state import RuntimeState
-from .storage import data_path
+from .exchange import MarketSymbolUnavailable
+from .storage import connect_database, connect_read_only_database, data_path
 from .trailing_stop import TrailingStopState
 
 
@@ -40,6 +41,8 @@ SHADOW_DATABASES = {
     STRATEGY_B_SHADOW: data_path("strategy_b_shadow.db"),
 }
 AGGRESSIVE_PAPER_DATABASE = data_path("aggressive_paper.db")
+PLUS5_FORWARD_DATABASE = data_path("strategy_plus5_forward.db")
+PLUS5_FORWARD_LABEL = "+5% NET ROI: BEARISH CONTINUATION + FIXED TP/SL"
 STRATEGY_FAMILY = {
     STRATEGY_A: "TOP LOSERS",
     STRATEGY_B: "TOP LOSERS",
@@ -100,10 +103,7 @@ class _PortfolioBook:
         self.exit_mode = EXIT_MODE[strategy]
         self.config = config
         self.lock = threading.RLock()
-        self.connection = sqlite3.connect(
-            str(path), check_same_thread=False, timeout=30
-        )
-        self.connection.execute("PRAGMA busy_timeout=30000")
+        self.connection = connect_database(path, check_same_thread=False)
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS forward_positions ("
             "position_id TEXT PRIMARY KEY, symbol TEXT NOT NULL UNIQUE, "
@@ -119,6 +119,26 @@ class _PortfolioBook:
             "stop_triggered_at TEXT, pending_exit_reason TEXT, "
             "pending_stop_trigger_price REAL)"
         )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS forward_position_reconciliations "
+            "(position_id TEXT PRIMARY KEY, strategy TEXT NOT NULL, "
+            "symbol TEXT NOT NULL, entry_at TEXT NOT NULL, entry_price REAL NOT NULL, "
+            "last_observed_price REAL NOT NULL, reconciled_at TEXT NOT NULL, "
+            "reason TEXT NOT NULL, accounting_status TEXT NOT NULL DEFAULT "
+            "'UNRESOLVED_MARKET_UNAVAILABLE', position_json TEXT NOT NULL)"
+        )
+        reconciliation_columns = {
+            row[1]
+            for row in self.connection.execute(
+                "PRAGMA table_info(forward_position_reconciliations)"
+            ).fetchall()
+        }
+        if "accounting_status" not in reconciliation_columns:
+            self.connection.execute(
+                "ALTER TABLE forward_position_reconciliations ADD COLUMN "
+                "accounting_status TEXT NOT NULL DEFAULT "
+                "'UNRESOLVED_MARKET_UNAVAILABLE'"
+            )
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS forward_signals ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, "
@@ -185,6 +205,13 @@ class _PortfolioBook:
             "entry_score REAL NOT NULL, exit_reason TEXT NOT NULL, "
             "gross_pnl REAL NOT NULL, fees REAL NOT NULL, slippage REAL NOT NULL, "
             "funding REAL, net_pnl REAL NOT NULL, estimated_expenses REAL)"
+        )
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS research_reconciliations ("
+            "research_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, "
+            "entry_at TEXT NOT NULL, entry_price REAL NOT NULL, "
+            "last_observed_price REAL NOT NULL, reconciled_at TEXT NOT NULL, "
+            "reason TEXT NOT NULL, accounting_status TEXT NOT NULL)"
         )
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS forward_market_data ("
@@ -611,6 +638,44 @@ class _PortfolioBook:
                 self.connection.rollback()
                 raise
 
+    def reconcile_unavailable_research_position(
+        self,
+        position: dict,
+        reason: str,
+    ) -> None:
+        with self.lock:
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO research_reconciliations "
+                    "(research_id,symbol,entry_at,entry_price,last_observed_price,"
+                    "reconciled_at,reason,accounting_status) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (
+                        position["research_id"],
+                        position["symbol"],
+                        position["entry_at"],
+                        float(position["entry_price"]),
+                        float(position["current_price"]),
+                        _utc_now(),
+                        reason,
+                        "UNRESOLVED_MARKET_UNAVAILABLE",
+                    ),
+                )
+                self.connection.execute(
+                    "UPDATE research_signals SET status="
+                    "'UNRESOLVED_MARKET_UNAVAILABLE' WHERE research_id=?",
+                    (position["research_id"],),
+                )
+                self.connection.execute(
+                    "DELETE FROM research_positions WHERE research_id=?",
+                    (position["research_id"],),
+                )
+                self.connection.commit()
+            except Exception:
+                self.connection.rollback()
+                raise
+
     def research_metrics(self) -> dict:
         with self.lock:
             observation_count = self.connection.execute(
@@ -789,6 +854,42 @@ class _PortfolioBook:
                 "DELETE FROM forward_positions WHERE position_id=?",
                 (position_id,),
             )
+
+    def reconcile_unavailable_position(
+        self,
+        position: dict,
+        reason: str,
+    ) -> None:
+        last_price = float(position.get("current_price") or position["entry_price"])
+        with self.lock:
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO forward_position_reconciliations "
+                    "(position_id,strategy,symbol,entry_at,entry_price,"
+                    "last_observed_price,reconciled_at,reason,accounting_status,"
+                    "position_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        position["position_id"],
+                        self.strategy,
+                        position["symbol"],
+                        position["entry_at"],
+                        float(position["entry_price"]),
+                        last_price,
+                        _utc_now(),
+                        reason,
+                        "UNRESOLVED_MARKET_UNAVAILABLE",
+                        json.dumps(position, sort_keys=True, default=str),
+                    ),
+                )
+                self.connection.execute(
+                    "DELETE FROM forward_positions WHERE position_id=?",
+                    (position["position_id"],),
+                )
+                self.connection.commit()
+            except Exception:
+                self.connection.rollback()
+                raise
 
     def append_signal(
         self,
@@ -1304,6 +1405,8 @@ class StrategyForwardPaper:
             except Exception as exc:
                 if getattr(self.exchange, "is_retryable_error", lambda _error: False)(exc):
                     failed = exc
+                if isinstance(exc, MarketSymbolUnavailable):
+                    self._reconcile_unavailable_symbol(symbol, exc)
                 for account in self.accounts.values():
                     if (
                         any(
@@ -1324,6 +1427,51 @@ class StrategyForwardPaper:
                 if account["book"].positions():
                     account["runtime"].set_market_state("OFFLINE", str(failed))
         return prices
+
+    def _reconcile_unavailable_symbol(
+        self,
+        symbol: str,
+        error: MarketSymbolUnavailable,
+    ) -> None:
+        reason = f"{type(error).__name__}: {error}"
+        for strategy, account in self.accounts.items():
+            book: _PortfolioBook = account["book"]
+            reconciled = False
+            for position in book.positions():
+                if position["symbol"] != symbol:
+                    continue
+                reconciled = True
+                history: TradeHistory = account["history"]
+                if not history.has_trade_id(position["position_id"]):
+                    book.reconcile_unavailable_position(
+                        position,
+                        reason,
+                    )
+                else:
+                    book.close_position(position["position_id"])
+
+            for position in book.research_open_positions():
+                if position["symbol"] == symbol:
+                    reconciled = True
+                    book.reconcile_unavailable_research_position(
+                        position,
+                        reason,
+                    )
+
+            if not reconciled:
+                continue
+            account["runtime"].log_execution_error(
+                f"Forward paper position reconciled with unknown P&L: {reason}"
+            )
+            account["runtime"].update_status(
+                "running",
+                "forward_paper",
+                (
+                    f"{strategy}: unavailable-market positions closed at their "
+                    "last saved marks; realized P&L remains unknown"
+                ),
+                reason,
+            )
 
     def _monitor_research_position(
         self,
@@ -2293,11 +2441,7 @@ class HighFrequencyPaperExperiment(StrategyForwardPaper):
 
 
 def _period_trade_metrics(path: Path, started_at: str) -> dict:
-    connection = sqlite3.connect(
-        f"{path.resolve().as_uri()}?mode=ro",
-        uri=True,
-        timeout=30,
-    )
+    connection = connect_read_only_database(path)
     try:
         has_trades = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades'"
@@ -3245,9 +3389,34 @@ def read_shadow_status(config: dict) -> dict:
     return result
 
 
-def read_forward_status(config: dict) -> dict:
+def plus5_forward_config(config: dict) -> dict:
+    settings = config.get("plus5_net_roi_forward", {})
+    leverage = float(settings["leverage"])
+    if leverage not in {2.0, 3.0}:
+        raise ValueError("plus5 forward leverage must be either 2x or 3x")
+    take_profit = float(settings["gross_take_profit_pct"])
+    stop_loss = float(settings["gross_stop_loss_pct"])
+    if take_profit <= 0 or stop_loss <= 0:
+        raise ValueError("plus5 forward gross ROI exits must be positive")
+    return {
+        **config,
+        "paper_trading": True,
+        "live_trading_enabled": False,
+        "leverage": int(leverage),
+        "emergency_stop_gross_roi_pct": stop_loss,
+        "paper_fixed_take_profit_gross_roi_pct": take_profit,
+        "paper_fixed_stop_loss_gross_roi_pct": stop_loss,
+    }
+
+
+def read_forward_status(
+    config: dict,
+    *,
+    database_paths: dict[str, Path] | None = None,
+) -> dict:
     results = {}
-    for strategy, path in STRATEGY_DATABASES.items():
+    paths = STRATEGY_DATABASES if database_paths is None else database_paths
+    for strategy, path in paths.items():
         if not path.exists():
             results[strategy] = None
             continue
@@ -3301,3 +3470,29 @@ def read_forward_status(config: dict) -> dict:
         history.connection.close()
         risk.connection.close()
     return results
+
+
+def read_plus5_status(config: dict) -> dict | None:
+    settings = config.get("plus5_net_roi_forward")
+    if not isinstance(settings, dict) or not settings:
+        return None
+    if not PLUS5_FORWARD_DATABASE.exists():
+        return None
+    account_config = plus5_forward_config(config)
+    status = read_forward_status(
+        account_config,
+        database_paths={STRATEGY_D: PLUS5_FORWARD_DATABASE},
+    )[STRATEGY_D]
+    if status is not None:
+        status.update({
+            "enabled": bool(settings.get("enabled", False)),
+            "leverage": int(float(settings["leverage"])),
+            "gross_take_profit_pct": float(settings["gross_take_profit_pct"]),
+            "gross_stop_loss_pct": float(settings["gross_stop_loss_pct"]),
+            "minimum_15m_rsi": float(settings["minimum_15m_rsi"]),
+            "maximum_15m_rsi": float(settings["maximum_15m_rsi"]),
+            "require_btc_1h_bearish": bool(
+                settings.get("require_btc_1h_bearish", True)
+            ),
+        })
+    return status

@@ -33,7 +33,10 @@ pages = [
         title="Strategies",
         icon=":material/tune:",
         url_path="strategies",
-        help="Compare the four paper portfolios and validation reports.",
+        help=(
+            "Compare core portfolios, the isolated +5% Net ROI simulation, "
+            "and validation reports."
+        ),
     ),
     st.Page(
         "app_pages/research.py",

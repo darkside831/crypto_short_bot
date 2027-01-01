@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from .storage import data_path
+from .storage import connect_database, connect_read_only_database, data_path
 from .strategy_comparison import VARIANTS
 
 
@@ -69,9 +69,8 @@ def save_selected_variant(
         raise ValueError(
             "The selected variant has not passed the out-of-sample validation gates"
         )
-    connection = sqlite3.connect(str(database), timeout=30)
+    connection = connect_database(database)
     try:
-        connection.execute("PRAGMA busy_timeout=30000")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS controlled_live_strategy_selection "
             "(id INTEGER PRIMARY KEY CHECK(id=1), variant TEXT NOT NULL, "
@@ -99,11 +98,7 @@ def selected_variant(
     if not report or not Path(database).exists():
         return None
     try:
-        connection = sqlite3.connect(
-            f"file:{Path(database).resolve().as_posix()}?mode=ro",
-            uri=True,
-            timeout=10,
-        )
+        connection = connect_read_only_database(database)
         try:
             row = connection.execute(
                 "SELECT variant,report_created_at "

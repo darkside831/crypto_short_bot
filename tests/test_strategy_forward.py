@@ -23,9 +23,12 @@ from crypto_short_bot.strategy_forward import (
     ShadowForwardPaper,
     StrategyForwardPaper,
     read_high_frequency_status,
+    read_plus5_status,
+    plus5_forward_config,
 )
 from crypto_short_bot.paper_broker import PaperBroker
 from crypto_short_bot.risk import RiskManager
+from crypto_short_bot.exchange import MarketSymbolUnavailable
 
 
 CONFIG = {
@@ -152,6 +155,75 @@ def _aggressive_paper(tmp_path, monkeypatch):
         },
         FakeExchange(),
     )
+
+
+def test_plus5_forward_config_forces_isolated_paper_fixed_exits():
+    config = {
+        **CONFIG,
+        "paper_trading": False,
+        "live_trading_enabled": True,
+        "plus5_net_roi_forward": {
+            "enabled": True,
+            "leverage": 2,
+            "gross_take_profit_pct": 6.0,
+            "gross_stop_loss_pct": 6.0,
+            "minimum_15m_rsi": 38.0,
+            "maximum_15m_rsi": 65.0,
+        },
+    }
+
+    variant = plus5_forward_config(config)
+
+    assert variant["paper_trading"] is True
+    assert variant["live_trading_enabled"] is False
+    assert variant["leverage"] == 2
+    assert variant["emergency_stop_gross_roi_pct"] == 6.0
+    assert variant["paper_fixed_take_profit_gross_roi_pct"] == 6.0
+    assert variant["paper_fixed_stop_loss_gross_roi_pct"] == 6.0
+
+
+def test_plus5_status_reads_its_dedicated_database(tmp_path, monkeypatch):
+    from crypto_short_bot import strategy_forward
+
+    database = tmp_path / "plus5.db"
+    monkeypatch.setattr(strategy_forward, "PLUS5_FORWARD_DATABASE", database)
+    monkeypatch.setattr(
+        strategy_forward,
+        "STRATEGY_DATABASES",
+        {STRATEGY_D: tmp_path / "core_d.db"},
+    )
+    config = {
+        **CONFIG,
+        "plus5_net_roi_forward": {
+            "enabled": True,
+            "leverage": 2,
+            "gross_take_profit_pct": 6.0,
+            "gross_stop_loss_pct": 6.0,
+            "minimum_15m_rsi": 38.0,
+            "maximum_15m_rsi": 65.0,
+        },
+    }
+    paper = StrategyForwardPaper(
+        plus5_forward_config(config),
+        FakeExchange(),
+        strategies=(STRATEGY_D,),
+        database_paths={STRATEGY_D: database},
+    )
+    try:
+        status = read_plus5_status(config)
+        assert status is not None
+        assert status["strategy"] == STRATEGY_D
+        assert status["enabled"] is True
+        assert status["leverage"] == 2
+        assert status["minimum_15m_rsi"] == 38.0
+        assert status["maximum_15m_rsi"] == 65.0
+        assert status["completed_trades"] == 0
+    finally:
+        for account in paper.accounts.values():
+            account["book"].connection.close()
+            account["history"].connection.close()
+            account["risk"].connection.close()
+            account["runtime"].connection.close()
 
 
 def test_aggressive_ledger_acceptance_is_not_overwritten_by_duplicates(tmp_path, monkeypatch):
@@ -829,3 +901,63 @@ def test_forward_monitor_deduplicates_quotes_and_preserves_positions_offline(
     for account in paper.accounts.values():
         assert account["book"].positions()[0]["symbol"] == candidate.symbol
         assert account["runtime"].market_connectivity()["state"] == "OFFLINE"
+
+
+def test_unavailable_symbol_reconciliation_preserves_unknown_pnl(
+    tmp_path,
+    monkeypatch,
+):
+    paper = _paper(tmp_path, monkeypatch)
+    account = paper.accounts[STRATEGY_A]
+    book = account["book"]
+    candidate = _candidate(7, ((1_700_000_000_000, -0.01),))
+    position = book.open_short(
+        candidate,
+        margin=0.64,
+        leverage=5,
+        fee_rate=0.001,
+        slippage_bps=5,
+        emergency_stop_roi_pct=5,
+        take_profit_roi_pct=10,
+        fixed_stop_roi_pct=5,
+    )
+    research_opened, reason = book.open_research_signal(
+        candidate,
+        fee_rate=0.001,
+        leverage=5,
+        slippage_bps=5,
+    )
+    assert research_opened, reason
+
+    paper._reconcile_unavailable_symbol(
+        candidate.symbol,
+        MarketSymbolUnavailable("symbol is absent from fresh BingX markets"),
+    )
+
+    assert book.positions() == []
+    assert book.research_open_positions() == []
+    assert account["history"].recent() == []
+    archived = book.connection.execute(
+        "SELECT position_id,symbol,last_observed_price,reason,accounting_status "
+        "FROM forward_position_reconciliations"
+    ).fetchone()
+    assert archived[0] == position["position_id"]
+    assert archived[1] == candidate.symbol
+    assert archived[3] == (
+        "MarketSymbolUnavailable: symbol is absent from fresh BingX markets"
+    )
+    assert archived[4] == "UNRESOLVED_MARKET_UNAVAILABLE"
+    unresolved = book.connection.execute(
+        "SELECT symbol,last_observed_price,accounting_status "
+        "FROM research_reconciliations"
+    ).fetchone()
+    assert unresolved[0] == candidate.symbol
+    assert unresolved[2] == "UNRESOLVED_MARKET_UNAVAILABLE"
+    assert account["risk"].active_capital == pytest.approx(8.0)
+    assert account["risk"].can_enter() == (True, "")
+
+    for saved_account in paper.accounts.values():
+        saved_account["book"].connection.close()
+        saved_account["history"].connection.close()
+        saved_account["risk"].connection.close()
+        saved_account["runtime"].connection.close()

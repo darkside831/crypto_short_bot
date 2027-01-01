@@ -5,7 +5,7 @@ import plotly.graph_objects as go
 
 from app_support import BROKER, CONFIG, RISK, RUNTIME
 from crypto_short_bot.history import TradeHistory
-from crypto_short_bot.engine_process import engine_pid
+from crypto_short_bot.engine_process import engine_pid, engine_status
 from crypto_short_bot.strategy_comparison import (
     BingXHistoryStore,
     VARIANTS,
@@ -16,11 +16,14 @@ from crypto_short_bot.strategy_forward import (
     STRATEGY_DATABASES,
     SHADOW_DATABASES,
     SHADOW_STRATEGIES,
+    PLUS5_FORWARD_DATABASE,
+    PLUS5_FORWARD_LABEL,
     read_shadow_status,
     AGGRESSIVE_PAPER_STRATEGY,
     read_aggressive_status,
     read_high_frequency_status,
     read_forward_status,
+    read_plus5_status,
 )
 from crypto_short_bot.research_portfolio import read_research_status
 from crypto_short_bot.research_strategies import (
@@ -28,6 +31,8 @@ from crypto_short_bot.research_strategies import (
     STRATEGY_F,
     STRATEGY_G,
 )
+from crypto_short_bot.github_plus5_store import read_cloud_plus5_metrics
+from crypto_short_bot.github_research_store import list_imported_snapshots
 from crypto_short_bot.dashboard_data import (
     forward_portfolio_trade_data,
     portfolio_signal_counts,
@@ -39,7 +44,32 @@ from crypto_short_bot.storage import data_path
 
 st.caption("Forward-paper portfolios are actual simulated trades; historical research is separate.")
 
+engine_snapshot = RUNTIME.dashboard_status()
+strategy_engine_status = engine_status(
+    engine_pid(),
+    RUNTIME.get_status(),
+    engine_snapshot.get("bot_status", "stopped"),
+    heartbeat_age_seconds=RUNTIME.heartbeat_age_seconds(),
+    heartbeat_timeout_seconds=float(CONFIG.get("heartbeat_timeout_seconds", 180)),
+)
+st.metric("Paper engine", strategy_engine_status, border=True)
+
 forward = read_forward_status(CONFIG)
+plus5_status = read_plus5_status(CONFIG)
+plus5_settings = CONFIG.get("plus5_net_roi_forward", {})
+cloud_plus5_snapshot = next(
+    (
+        snapshot
+        for snapshot in list_imported_snapshots()
+        if snapshot.get("plus5_path") is not None
+    ),
+    None,
+)
+cloud_plus5_metrics = (
+    read_cloud_plus5_metrics(cloud_plus5_snapshot["plus5_path"])
+    if cloud_plus5_snapshot
+    else None
+)
 rows = []
 for strategy in STRATEGIES:
     status = forward.get(strategy)
@@ -88,6 +118,69 @@ for strategy in STRATEGIES:
         }
     )
 
+if plus5_status:
+    plus5_history = TradeHistory(PLUS5_FORWARD_DATABASE)
+    plus5_stats = plus5_history.statistics()
+    plus5_history.connection.close()
+    rows.append({
+        "Portfolio": PLUS5_FORWARD_LABEL,
+        "Completed trades": plus5_status["completed_trades"],
+        "Wins": plus5_stats["winning_trades"],
+        "Losses": plus5_stats["losing_trades"],
+        "Win rate": f"{plus5_status['win_rate_pct']:.1f}%",
+        "Net P&L": f"${plus5_status['net_pnl']:.4f}",
+        "Profit factor": (
+            f"{plus5_status['profit_factor']:.3f}"
+            if plus5_status["profit_factor"] is not None
+            else "N/A"
+        ),
+        "Maximum drawdown": f"{plus5_status['maximum_drawdown_pct']:.2f}%",
+        "Status": (
+            "Disabled"
+            if not plus5_status["enabled"]
+            else "Trading blocked"
+            if plus5_status["entry_block_reason"]
+            or plus5_status["daily_loss_limit_reached"]
+            else "Monitoring"
+        ),
+    })
+else:
+    rows.append({
+        "Portfolio": PLUS5_FORWARD_LABEL,
+        "Completed trades": 0,
+        "Wins": 0,
+        "Losses": 0,
+        "Win rate": "N/A",
+        "Net P&L": "$0.0000",
+        "Profit factor": "N/A",
+        "Maximum drawdown": "N/A",
+        "Status": (
+            "Enabled; waiting for engine initialization"
+            if plus5_settings.get("enabled", False)
+            else "Disabled"
+        ),
+    })
+
+if cloud_plus5_metrics:
+    rows.append({
+        "Portfolio": "Plus5 cloud simulation (GitHub)",
+        "Completed trades": cloud_plus5_metrics["completed_trades"],
+        "Wins": cloud_plus5_metrics["wins"],
+        "Losses": cloud_plus5_metrics["losses"],
+        "Win rate": f"{cloud_plus5_metrics['win_rate_pct']:.1f}%",
+        "Net P&L": f"${cloud_plus5_metrics['net_pnl_before_funding']:.4f}",
+        "Profit factor": (
+            f"{cloud_plus5_metrics['profit_factor']:.3f}"
+            if cloud_plus5_metrics["profit_factor"] is not None
+            else "N/A"
+        ),
+        "Maximum drawdown": f"{cloud_plus5_metrics['maximum_drawdown_pct']:.2f}%",
+        "Status": (
+            "Read-only cloud paper snapshot · funding excluded · "
+            f"{cloud_plus5_metrics['last_scan_status']}"
+        ),
+    })
+
 research_status = read_research_status(CONFIG)
 research_labels = {
     STRATEGY_E: "E. Volatility-adjusted trend",
@@ -95,7 +188,7 @@ research_labels = {
     STRATEGY_G: "G. Short-term mean reversion",
 }
 
-st.subheader("Seven-strategy activity monitor")
+st.subheader("Forward portfolio activity monitor")
 activity_rows = []
 for strategy in STRATEGIES:
     status = forward.get(strategy)
@@ -137,6 +230,75 @@ for strategy in STRATEGIES:
         "Exact inactivity reason": blocked_reason or "Evaluating qualifying signals",
     })
 
+if not plus5_status:
+    activity_rows.append({
+        "Strategy": PLUS5_FORWARD_LABEL,
+        "Status": (
+            "NOT INITIALIZED"
+            if plus5_settings.get("enabled", False)
+            else "DISABLED"
+        ),
+        "Last successful scan": "No forward database",
+        "Signals detected": 0,
+        "Signals accepted": 0,
+        "Signals rejected": 0,
+        "Open positions": 0,
+        "Completed trades": 0,
+        "Exact inactivity reason": (
+            "Waiting for paper-engine initialization"
+            if plus5_settings.get("enabled", False)
+            else "Forward portfolio disabled in configuration"
+        ),
+    })
+else:
+    plus5_blocked_reason = (
+        plus5_status.get("entry_block_reason")
+        or plus5_status.get("latest_entry_rejection_reason")
+    )
+    if not plus5_status["enabled"]:
+        plus5_activity_status = "DISABLED"
+    elif plus5_status["entry_block_reason"] or plus5_status["daily_loss_limit_reached"]:
+        plus5_activity_status = "BLOCKED BY RISK"
+    elif plus5_status["position_count"] > 0:
+        plus5_activity_status = "ACTIVE"
+    elif strategy_engine_status != "RUNNING":
+        plus5_activity_status = f"ENGINE {strategy_engine_status}"
+    else:
+        plus5_activity_status = "WAITING FOR SIGNAL"
+    activity_rows.append({
+        "Strategy": PLUS5_FORWARD_LABEL,
+        "Status": plus5_activity_status,
+        "Last successful scan": (
+            plus5_status.get("latest_signal", {}).get("observed_at")
+            if plus5_status.get("latest_signal")
+            else "No signal scan recorded"
+        ),
+        "Signals detected": plus5_status.get("market_observations", 0),
+        "Signals accepted": plus5_status.get("entries_approved", 0),
+        "Signals rejected": plus5_status.get("entries_rejected", 0),
+        "Open positions": plus5_status["position_count"],
+        "Completed trades": plus5_status["completed_trades"],
+        "Exact inactivity reason": (
+            plus5_blocked_reason or "Evaluating qualifying signals"
+        ),
+    })
+
+if cloud_plus5_metrics:
+    activity_rows.append({
+        "Strategy": "Plus5 cloud simulation (GitHub)",
+        "Status": f"READ-ONLY SNAPSHOT · {cloud_plus5_metrics['last_scan_status']}",
+        "Last successful scan": cloud_plus5_metrics["last_scan_at"] or "No scan recorded",
+        "Signals detected": cloud_plus5_metrics["observations"],
+        "Signals accepted": cloud_plus5_metrics["entries_approved"],
+        "Signals rejected": cloud_plus5_metrics["entries_rejected"],
+        "Open positions": cloud_plus5_metrics["position_count"],
+        "Completed trades": cloud_plus5_metrics["completed_trades"],
+        "Exact inactivity reason": (
+            cloud_plus5_metrics["last_error"]
+            or "Imported GitHub paper snapshot; not a live dashboard connection"
+        ),
+    })
+
 for strategy, label in research_labels.items():
     status = research_status[strategy]
     if status.get("status") == "RUNNING":
@@ -168,8 +330,65 @@ for strategy, label in research_labels.items():
 st.dataframe(
     activity_rows,
     hide_index=True,
-    alt="Independent activity and rejection state for strategies A through G",
+    alt="Activity and rejection status for strategies A through G and the +5% Net ROI portfolio",
 )
+
+st.subheader(PLUS5_FORWARD_LABEL)
+if plus5_status is None:
+    if plus5_settings.get("enabled", False):
+        st.info(
+            "The isolated +5% Net ROI portfolio is enabled and will initialize "
+            "when the paper engine starts. Live trading remains disabled."
+        )
+    else:
+        st.caption("The isolated +5% Net ROI portfolio is disabled.")
+else:
+    with st.container(border=True):
+        st.caption(
+            f"Portfolio status: {strategy_engine_status}. "
+            "Bearish Continuation only · "
+            f"BTC 1H bearish {'required' if plus5_status['require_btc_1h_bearish'] else 'not required'} · "
+            f"15m RSI {plus5_status['minimum_15m_rsi']:.0f}–"
+            f"{plus5_status['maximum_15m_rsi']:.0f} · "
+            f"{plus5_status['leverage']}x leverage · fixed +"
+            f"{plus5_status['gross_take_profit_pct']:.1f}% / −"
+            f"{plus5_status['gross_stop_loss_pct']:.1f}% gross-ROI exits · "
+            "trailing stop disabled · live trading disabled."
+        )
+        with st.container(horizontal=True):
+            st.metric("Open positions", plus5_status["position_count"], border=True)
+            st.metric("Completed trades", plus5_status["completed_trades"], border=True)
+            st.metric(
+                "Win rate",
+                f"{plus5_status['win_rate_pct']:.1f}%",
+                border=True,
+            )
+            st.metric("Net P&L", f"${plus5_status['net_pnl']:.4f}", border=True)
+
+st.subheader("GitHub cloud Plus5 (read-only snapshot)")
+if cloud_plus5_metrics:
+    st.caption(
+        f"Imported snapshot {cloud_plus5_snapshot['snapshot_id']} · "
+        f"last scan {cloud_plus5_metrics['last_scan_at'] or 'not recorded'} · "
+        "paper-only 2x simulation · P&L includes configured fees and slippage; "
+        "funding is unavailable and excluded. This is separate from the local "
+        "Plus5 portfolio."
+    )
+    with st.container(horizontal=True):
+        st.metric("Cloud open positions", cloud_plus5_metrics["position_count"], border=True)
+        st.metric("Cloud completed trades", cloud_plus5_metrics["completed_trades"], border=True)
+        st.metric("Cloud win rate", f"{cloud_plus5_metrics['win_rate_pct']:.1f}%", border=True)
+        st.metric(
+            "Cloud net P&L before funding",
+            f"${cloud_plus5_metrics['net_pnl_before_funding']:.4f}",
+            border=True,
+        )
+else:
+    st.caption(
+        "No verified GitHub Plus5 snapshot is imported. Run "
+        "`python -m crypto_short_bot.sync_cloud_data --from-github "
+        "--repository OWNER/REPOSITORY` after a workflow run."
+    )
 
 st.subheader("Strategy performance")
 performance_rows = []
@@ -188,6 +407,32 @@ for strategy in STRATEGIES:
             "Completed trades": int(status["completed_trades"]),
             "View": "Forward paper",
         })
+if plus5_status:
+    performance_rows.append({
+        "Portfolio": PLUS5_FORWARD_LABEL,
+        "Net P&L": float(plus5_status["net_pnl"]),
+        "Profit factor": (
+            float(plus5_status["profit_factor"])
+            if plus5_status["profit_factor"] is not None
+            else None
+        ),
+        "Maximum drawdown": float(plus5_status["maximum_drawdown_pct"]),
+        "Completed trades": int(plus5_status["completed_trades"]),
+        "View": "Isolated forward paper",
+    })
+if cloud_plus5_metrics:
+    performance_rows.append({
+        "Portfolio": "Plus5 cloud simulation (GitHub)",
+        "Net P&L": float(cloud_plus5_metrics["net_pnl_before_funding"]),
+        "Profit factor": (
+            float(cloud_plus5_metrics["profit_factor"])
+            if cloud_plus5_metrics["profit_factor"] is not None
+            else None
+        ),
+        "Maximum drawdown": float(cloud_plus5_metrics["maximum_drawdown_pct"]),
+        "Completed trades": int(cloud_plus5_metrics["completed_trades"]),
+        "View": "Read-only GitHub paper snapshot; funding excluded",
+    })
 for strategy, label in research_labels.items():
     status = research_status[strategy]
     performance_rows.append({
@@ -278,6 +523,7 @@ if not performance_frame.empty:
             net_fig,
             width="stretch",
             config={"displayModeBar": False, "responsive": True},
+            alt="Net realized P&L by forward and research portfolio",
         )
     with right:
         drawdown_fig = go.Figure(go.Bar(
@@ -297,12 +543,14 @@ if not performance_frame.empty:
             drawdown_fig,
             width="stretch",
             config={"displayModeBar": False, "responsive": True},
+            alt="Maximum drawdown by forward and research portfolio",
         )
 
 st.subheader("Equity and realized-P&L curves")
 curve_paths = {}
 for strategy, path in STRATEGY_DATABASES.items():
     curve_paths[strategy] = path
+curve_paths[PLUS5_FORWARD_LABEL] = PLUS5_FORWARD_DATABASE
 for strategy, path in SHADOW_DATABASES.items():
     curve_paths[strategy] = path
 curve_paths["HIGH-FREQUENCY PAPER EXPERIMENT"] = data_path("high_frequency_paper.db")
@@ -347,6 +595,7 @@ st.plotly_chart(
     equity_fig,
     width="stretch",
     config={"displayModeBar": True, "responsive": True},
+    alt="Cumulative realized P&L over time for the selected portfolios",
 )
 
 st.subheader("Signal acceptance")
@@ -354,6 +603,10 @@ signal_rows = []
 for strategy, path in STRATEGY_DATABASES.items():
     counts = portfolio_signal_counts(path)
     signal_rows.append({"Portfolio": strategy, **counts})
+signal_rows.append({
+    "Portfolio": PLUS5_FORWARD_LABEL,
+    **portfolio_signal_counts(PLUS5_FORWARD_DATABASE),
+})
 for strategy, path in SHADOW_DATABASES.items():
     counts = portfolio_signal_counts(path)
     signal_rows.append({"Portfolio": strategy, **counts})
@@ -416,6 +669,7 @@ st.plotly_chart(
     signal_fig,
     width="stretch",
     config={"displayModeBar": False, "responsive": True},
+    alt="Evaluated signals by qualification, acceptance, and rejection for the selected portfolio",
 )
 st.caption(
     f"{selected_signal_portfolio}: "
@@ -431,6 +685,13 @@ for strategy, path in STRATEGY_DATABASES.items():
     if not part.empty:
         part["Portfolio"] = strategy
         rejection_frame_parts.append(part)
+plus5_rejections = rejection_reasons(
+    PLUS5_FORWARD_DATABASE,
+    "forward_observations",
+)
+if not plus5_rejections.empty:
+    plus5_rejections["Portfolio"] = PLUS5_FORWARD_LABEL
+    rejection_frame_parts.append(plus5_rejections)
 for strategy, path in SHADOW_DATABASES.items():
     part = rejection_reasons(path, "forward_observations")
     if not part.empty:
@@ -479,6 +740,7 @@ else:
         rejection_fig,
         width="stretch",
         config={"displayModeBar": False, "responsive": True},
+        alt="Most common recorded signal rejection reasons for the selected portfolio",
     )
 
 st.subheader("Win/loss distribution")
@@ -495,6 +757,15 @@ for strategy in STRATEGIES:
             "Wins": int(history_stats["winning_trades"]),
             "Losses": int(history_stats["losing_trades"]),
         })
+if plus5_status:
+    plus5_history = TradeHistory(PLUS5_FORWARD_DATABASE)
+    plus5_stats = plus5_history.statistics()
+    plus5_history.connection.close()
+    win_loss_rows.append({
+        "Portfolio": PLUS5_FORWARD_LABEL,
+        "Wins": int(plus5_stats["winning_trades"]),
+        "Losses": int(plus5_stats["losing_trades"]),
+    })
 for strategy, label in research_labels.items():
     status = research_status[strategy]
     win_loss_rows.append({
@@ -573,6 +844,7 @@ if not win_loss_frame.empty:
         win_loss_fig,
         width="stretch",
         config={"displayModeBar": False, "responsive": True},
+        alt="Winning and losing completed trades across paper portfolios",
     )
 
 st.subheader("A/B Shadow Paper Portfolios")
@@ -779,7 +1051,7 @@ for strategy, label in research_labels.items():
 st.dataframe(
     rows,
     hide_index=True,
-    alt="Four existing and three independent research paper portfolios",
+    alt="Four core portfolios, the isolated +5% Net ROI portfolio, and three research portfolios",
 )
 
 st.subheader(HIGH_FREQUENCY_STRATEGY)

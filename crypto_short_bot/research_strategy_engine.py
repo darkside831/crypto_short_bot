@@ -26,7 +26,12 @@ from .research_strategies import (
     candles_frame,
     resample_ohlcv,
 )
-from .storage import DATA_DIR, data_path
+from .storage import (
+    DATA_DIR,
+    connect_database,
+    connect_read_only_database,
+    data_path,
+)
 
 
 _LOCK_PATH = DATA_DIR / ".research-strategy-engine.lock"
@@ -222,12 +227,7 @@ class ResearchStrategySuite:
 
         if not self.data_path.exists():
             return []
-        connection = sqlite3.connect(
-            f"{self.data_path.resolve().as_uri()}?mode=ro",
-            uri=True,
-            timeout=30,
-        )
-        connection.execute("PRAGMA busy_timeout=30000")
+        connection = connect_read_only_database(self.data_path)
         try:
             return [
                 [int(row[0]), *[float(value) for value in row[1:]]]
@@ -264,8 +264,7 @@ class ResearchStrategySuite:
 
         if not self.data_path.exists() or not candles:
             return
-        with sqlite3.connect(str(self.data_path), timeout=30) as connection:
-            connection.execute("PRAGMA busy_timeout=30000")
+        with connect_database(self.data_path) as connection:
             connection.executemany(
                 "INSERT OR IGNORE INTO historical_ohlcv "
                 "(symbol,timeframe,timestamp,open,high,low,close,volume) "

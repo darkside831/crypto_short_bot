@@ -1,10 +1,11 @@
 import json
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .storage import data_path
+from .storage import connect_database, data_path
 from .trailing_stop import TrailingStopState
 
 
@@ -32,12 +33,8 @@ class PaperBroker:
     def __init__(self, path: str | Path | None = None):
         path = path or data_path("crypto_short_bot.db")
         self.path = Path(path)
-        self.connection = sqlite3.connect(
-            str(path),
-            check_same_thread=False,
-            timeout=30,
-        )
-        self.connection.execute("PRAGMA busy_timeout=30000")
+        self.lock = threading.RLock()
+        self.connection = connect_database(path, check_same_thread=False)
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS paper_position "
             "(id INTEGER PRIMARY KEY CHECK (id = 1), symbol TEXT, entry_price REAL, "
@@ -57,6 +54,27 @@ class PaperBroker:
                     f"ALTER TABLE paper_position ADD COLUMN {name} {sql_type}"
                 )
         self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS paper_position_reconciliations "
+            "(position_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, entry_at TEXT, "
+            "entry_price REAL NOT NULL, last_observed_price REAL NOT NULL, "
+            "reconciled_at TEXT NOT NULL, reason TEXT NOT NULL, "
+            "accounting_status TEXT NOT NULL DEFAULT "
+            "'UNRESOLVED_MARKET_UNAVAILABLE', "
+            "position_json TEXT NOT NULL)"
+        )
+        reconciliation_columns = {
+            row[1]
+            for row in self.connection.execute(
+                "PRAGMA table_info(paper_position_reconciliations)"
+            ).fetchall()
+        }
+        if "accounting_status" not in reconciliation_columns:
+            self.connection.execute(
+                "ALTER TABLE paper_position_reconciliations ADD COLUMN "
+                "accounting_status TEXT NOT NULL DEFAULT "
+                "'UNRESOLVED_MARKET_UNAVAILABLE'"
+            )
+        self.connection.execute(
             "UPDATE paper_position SET position_id=? "
             "WHERE id=1 AND position_id IS NULL",
             (str(uuid.uuid4()),),
@@ -64,14 +82,15 @@ class PaperBroker:
         self.connection.commit()
 
     def get_position(self) -> dict | None:
-        row = self.connection.execute(
-            "SELECT symbol, entry_price, current_price, size, margin, leverage, "
-            "emergency_stop_price, trailing_active, lowest_price, trailing_stop_price, "
-            "position_id, entry_at, entry_score, entry_signals, "
-            "max_favorable_excursion, max_adverse_excursion, stop_triggered_at, "
-            "pending_exit_reason, pending_stop_trigger_price, entry_fee_rate, "
-            "entry_slippage_bps, expense_source FROM paper_position WHERE id=1"
-        ).fetchone()
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT symbol, entry_price, current_price, size, margin, leverage, "
+                "emergency_stop_price, trailing_active, lowest_price, trailing_stop_price, "
+                "position_id, entry_at, entry_score, entry_signals, "
+                "max_favorable_excursion, max_adverse_excursion, stop_triggered_at, "
+                "pending_exit_reason, pending_stop_trigger_price, entry_fee_rate, "
+                "entry_slippage_bps, expense_source FROM paper_position WHERE id=1"
+            ).fetchone()
         if not row:
             return None
         keys = (
@@ -119,42 +138,43 @@ class PaperBroker:
             if entry_signals is not None
             else None
         )
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
-            if self.connection.execute(
-                "SELECT 1 FROM paper_position WHERE id=1"
-            ).fetchone():
-                raise RuntimeError("a paper position is already open")
-            self.connection.execute(
-                "INSERT INTO paper_position "
-                "(id, symbol, entry_price, current_price, size, margin, leverage, "
-                "emergency_stop_price, trailing_active, lowest_price, trailing_stop_price, "
-                "position_id, entry_at, entry_score, entry_signals, "
-                "max_favorable_excursion, max_adverse_excursion, entry_fee_rate, "
-                "entry_slippage_bps, expense_source) "
-                "VALUES (1, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, 0, 0, ?, ?, ?)",
-                (
-                    symbol,
-                    entry_price,
-                    entry_price,
-                    size,
-                    margin,
-                    leverage,
-                    emergency_stop,
-                    entry_price,
-                    position_id,
-                    entry_at or _utc_now(),
-                    entry_score,
-                    signals_json,
-                    entry_fee_rate,
-                    entry_slippage_bps,
-                    expense_source,
-                ),
-            )
-            self.connection.commit()
-        except Exception:
-            self.connection.rollback()
-            raise
+        with self.lock:
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                if self.connection.execute(
+                    "SELECT 1 FROM paper_position WHERE id=1"
+                ).fetchone():
+                    raise RuntimeError("a paper position is already open")
+                self.connection.execute(
+                    "INSERT INTO paper_position "
+                    "(id, symbol, entry_price, current_price, size, margin, leverage, "
+                    "emergency_stop_price, trailing_active, lowest_price, trailing_stop_price, "
+                    "position_id, entry_at, entry_score, entry_signals, "
+                    "max_favorable_excursion, max_adverse_excursion, entry_fee_rate, "
+                    "entry_slippage_bps, expense_source) "
+                    "VALUES (1, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, 0, 0, ?, ?, ?)",
+                    (
+                        symbol,
+                        entry_price,
+                        entry_price,
+                        size,
+                        margin,
+                        leverage,
+                        emergency_stop,
+                        entry_price,
+                        position_id,
+                        entry_at or _utc_now(),
+                        entry_score,
+                        signals_json,
+                        entry_fee_rate,
+                        entry_slippage_bps,
+                        expense_source,
+                    ),
+                )
+                self.connection.commit()
+            except Exception:
+                self.connection.rollback()
+                raise
         return self.get_position()
 
     def update_with_decision(
@@ -163,67 +183,68 @@ class PaperBroker:
         activation_gross_roi_pct: float,
         trailing_distance_pct: float,
     ) -> tuple[dict | None, str | None, float | None]:
-        position = self.get_position()
-        if not position:
-            return None, None, None
-        current_price = float(current_price)
-        if current_price <= 0:
-            raise ValueError("observed market price must be positive")
-        entry = float(position["entry_price"])
-        state = TrailingStopState(
-            entry_price=entry,
-            lowest_price=float(position["lowest_price"]),
-            trailing_active=bool(position["trailing_active"]),
-            trailing_stop_price=(
-                float(position["trailing_stop_price"])
-                if position["trailing_stop_price"] is not None
-                else None
-            ),
-            emergency_stop_price=float(position["emergency_stop_price"]),
-        )
-        reason = position["pending_exit_reason"]
-        trigger_price = position["pending_stop_trigger_price"]
-        if not reason:
-            emergency_close = state.should_emergency_close(current_price)
-            trailing_close, _ = state.update(
-                current_price,
-                float(position["leverage"]),
-                float(activation_gross_roi_pct),
-                float(trailing_distance_pct),
+        with self.lock:
+            position = self.get_position()
+            if not position:
+                return None, None, None
+            current_price = float(current_price)
+            if current_price <= 0:
+                raise ValueError("observed market price must be positive")
+            entry = float(position["entry_price"])
+            state = TrailingStopState(
+                entry_price=entry,
+                lowest_price=float(position["lowest_price"]),
+                trailing_active=bool(position["trailing_active"]),
+                trailing_stop_price=(
+                    float(position["trailing_stop_price"])
+                    if position["trailing_stop_price"] is not None
+                    else None
+                ),
+                emergency_stop_price=float(position["emergency_stop_price"]),
             )
-            if emergency_close:
-                reason = "emergency_stop"
-                trigger_price = state.emergency_stop_price
-            elif trailing_close:
-                reason = "trailing_stop"
-                trigger_price = state.trailing_stop_price
+            reason = position["pending_exit_reason"]
+            trigger_price = position["pending_stop_trigger_price"]
+            if not reason:
+                emergency_close = state.should_emergency_close(current_price)
+                trailing_close, _ = state.update(
+                    current_price,
+                    float(position["leverage"]),
+                    float(activation_gross_roi_pct),
+                    float(trailing_distance_pct),
+                )
+                if emergency_close:
+                    reason = "emergency_stop"
+                    trigger_price = state.emergency_stop_price
+                elif trailing_close:
+                    reason = "trailing_stop"
+                    trigger_price = state.trailing_stop_price
 
-        gross_pnl = float(position["size"]) * (entry - current_price)
-        mfe = max(float(position["max_favorable_excursion"] or 0.0), gross_pnl)
-        mae = min(float(position["max_adverse_excursion"] or 0.0), gross_pnl)
-        triggered_at = position["stop_triggered_at"]
-        if reason and not triggered_at:
-            triggered_at = _utc_now()
-        self.connection.execute(
-            "UPDATE paper_position SET current_price=?, trailing_active=?, "
-            "lowest_price=?, trailing_stop_price=?, max_favorable_excursion=?, "
-            "max_adverse_excursion=?, stop_triggered_at=?, pending_exit_reason=?, "
-            "pending_stop_trigger_price=? WHERE id=1 AND position_id=?",
-            (
-                current_price,
-                int(state.trailing_active),
-                state.lowest_price,
-                state.trailing_stop_price,
-                mfe,
-                mae,
-                triggered_at,
-                reason,
-                trigger_price,
-                position["position_id"],
-            ),
-        )
-        self.connection.commit()
-        return self.get_position(), reason, trigger_price
+            gross_pnl = float(position["size"]) * (entry - current_price)
+            mfe = max(float(position["max_favorable_excursion"] or 0.0), gross_pnl)
+            mae = min(float(position["max_adverse_excursion"] or 0.0), gross_pnl)
+            triggered_at = position["stop_triggered_at"]
+            if reason and not triggered_at:
+                triggered_at = _utc_now()
+            self.connection.execute(
+                "UPDATE paper_position SET current_price=?, trailing_active=?, "
+                "lowest_price=?, trailing_stop_price=?, max_favorable_excursion=?, "
+                "max_adverse_excursion=?, stop_triggered_at=?, pending_exit_reason=?, "
+                "pending_stop_trigger_price=? WHERE id=1 AND position_id=?",
+                (
+                    current_price,
+                    int(state.trailing_active),
+                    state.lowest_price,
+                    state.trailing_stop_price,
+                    mfe,
+                    mae,
+                    triggered_at,
+                    reason,
+                    trigger_price,
+                    position["position_id"],
+                ),
+            )
+            self.connection.commit()
+            return self.get_position(), reason, trigger_price
 
     def update(
         self,
@@ -239,21 +260,63 @@ class PaperBroker:
         return position, reason is not None
 
     def close_position(self, position_id: str | None = None) -> dict | None:
-        position = self.get_position()
-        if not position or (
-            position_id is not None and position["position_id"] != position_id
-        ):
-            return None
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
-            self.connection.execute(
-                "DELETE FROM paper_position WHERE id=1 AND position_id=?",
-                (position["position_id"],),
+        with self.lock:
+            position = self.get_position()
+            if not position or (
+                position_id is not None and position["position_id"] != position_id
+            ):
+                return None
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                self.connection.execute(
+                    "DELETE FROM paper_position WHERE id=1 AND position_id=?",
+                    (position["position_id"],),
+                )
+                self.connection.commit()
+            except Exception:
+                self.connection.rollback()
+                raise
+        return position
+
+    def reconcile_unavailable_position(
+        self,
+        position_id: str,
+        reason: str,
+    ) -> dict | None:
+        with self.lock:
+            position = self.get_position()
+            if not position or position["position_id"] != position_id:
+                return None
+            last_price = float(
+                position.get("current_price") or position["entry_price"]
             )
-            self.connection.commit()
-        except Exception:
-            self.connection.rollback()
-            raise
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO paper_position_reconciliations "
+                    "(position_id,symbol,entry_at,entry_price,last_observed_price,"
+                    "reconciled_at,reason,accounting_status,position_json) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        position["position_id"],
+                        position["symbol"],
+                        position.get("entry_at"),
+                        float(position["entry_price"]),
+                        last_price,
+                        _utc_now(),
+                        reason,
+                        "UNRESOLVED_MARKET_UNAVAILABLE",
+                        json.dumps(position, sort_keys=True, default=str),
+                    ),
+                )
+                self.connection.execute(
+                    "DELETE FROM paper_position WHERE id=1 AND position_id=?",
+                    (position["position_id"],),
+                )
+                self.connection.commit()
+            except Exception:
+                self.connection.rollback()
+                raise
         return position
 
     def gross_roi_pct(self) -> float:

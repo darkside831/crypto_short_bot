@@ -12,7 +12,7 @@ import uuid
 import warnings
 from pathlib import Path
 
-from .storage import DATABASE_NAMES
+from .storage import DATABASE_NAMES, OPTIONAL_DATABASE_NAMES
 
 
 _TARGET = re.compile(r"^[A-Za-z0-9._@:-]{1,255}$")
@@ -58,8 +58,12 @@ def _verify_snapshot(snapshot: Path, expected_id: str) -> None:
     for name in DATABASE_NAMES:
         record = database_records.get(name)
         path = snapshot / name
-        if not record or not path.is_file():
+        if not record:
+            if name in OPTIONAL_DATABASE_NAMES:
+                continue
             raise ValueError(f"snapshot is missing required database {name}")
+        if not path.is_file():
+            raise ValueError(f"snapshot is missing database file {name}")
         digest = hashlib.sha256()
         with path.open("rb") as database_file:
             for block in iter(lambda: database_file.read(1024 * 1024), b""):
@@ -191,14 +195,44 @@ def sync_cloud_snapshot(
     return final_path
 
 
+def sync_github_plus5_snapshot(
+    *,
+    repository: str,
+    cache_dir: str | Path | None = None,
+    gh_executable: str = "gh",
+) -> Path:
+    from .github_research_store import import_latest_snapshot, verify_snapshot
+
+    imported = import_latest_snapshot(
+        repository,
+        cache_dir=cache_dir,
+        gh_executable=gh_executable,
+        require_plus5=True,
+    )
+    manifest = verify_snapshot(imported)
+    database_path = imported / "strategy_plus5_cloud.db"
+    if manifest.get("plus5_database", {}).get("file") != database_path.name:
+        raise ValueError("verified snapshot does not identify the Plus5 database")
+    return database_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Pull a consistent read-only cloud snapshot over SSH."
+        description="Pull a read-only SSH snapshot or an isolated GitHub Plus5 snapshot."
     )
-    parser.add_argument("--target", required=True, help="SSH alias or user@host")
+    parser.add_argument("--target", help="SSH alias or user@host")
+    parser.add_argument(
+        "--from-github",
+        action="store_true",
+        help="import strategy_plus5_cloud.db from the private research-state branch",
+    )
+    parser.add_argument(
+        "--repository",
+        help="GitHub repository in OWNER/REPOSITORY form (required with --from-github)",
+    )
     parser.add_argument(
         "--cache-dir",
-        default=str(Path.home() / ".crypto-short-bot" / "cloud-cache"),
+        help="destination cache; defaults to a source-specific private cache",
     )
     parser.add_argument("--project-dir", default="/opt/crypto-short-bot")
     parser.add_argument(
@@ -212,9 +246,30 @@ def main() -> None:
     )
     parser.add_argument("--identity-file")
     args = parser.parse_args()
+    if args.from_github:
+        if not args.repository:
+            parser.error("--repository OWNER/REPOSITORY is required with --from-github")
+        cache_dir = args.cache_dir or str(
+            Path.home() / ".crypto-short-bot" / "github-research"
+        )
+        database_path = sync_github_plus5_snapshot(
+            repository=args.repository,
+            cache_dir=cache_dir,
+        )
+        print(f"Verified isolated GitHub Plus5 paper database: {database_path}")
+        print(
+            "The file is stored in the GitHub snapshot cache; local trading "
+            "databases and portfolios were not modified."
+        )
+        return
+    if not args.target:
+        parser.error("--target is required unless --from-github is selected")
     snapshot = sync_cloud_snapshot(
         target=args.target,
-        cache_dir=args.cache_dir,
+        cache_dir=(
+            args.cache_dir
+            or str(Path.home() / ".crypto-short-bot" / "cloud-cache")
+        ),
         project_dir=args.project_dir,
         remote_python=args.remote_python,
         remote_data_dir=args.remote_data_dir,

@@ -10,6 +10,10 @@ from crypto_short_bot.storage import (
     remote_snapshot_manifest,
 )
 from crypto_short_bot.dashboard_data import realized_pnl_curve
+from crypto_short_bot.strategy_forward import (
+    PLUS5_FORWARD_LABEL,
+    read_plus5_status,
+)
 
 
 st.caption("A simple overview of the paper trading system.")
@@ -57,6 +61,8 @@ stats = HISTORY.statistics()
 position = BROKER.get_position()
 mode = RUNTIME.get_mode()
 mode_name = "Paper trading" if mode == "paper" else mode.replace("_", " ").title()
+plus5_status = read_plus5_status(CONFIG)
+plus5_settings = CONFIG.get("plus5_net_roi_forward", {})
 
 with st.container(horizontal=True):
     st.metric("Bot status", status_text, border=True)
@@ -89,6 +95,45 @@ if not stats["net_pnl_complete"]:
         "provisional P&L because funding is unresolved. The displayed total "
         "includes only finalized net P&L."
     )
+
+st.subheader(PLUS5_FORWARD_LABEL)
+if plus5_status is None:
+    if plus5_settings.get("enabled", False):
+        st.info(
+            "The isolated +5% Net ROI portfolio is enabled and will initialize "
+            "when the paper engine starts. Live trading remains disabled."
+        )
+    else:
+        st.caption("The isolated +5% Net ROI portfolio is disabled.")
+else:
+    portfolio_status = (
+        "DISABLED"
+        if not plus5_status["enabled"]
+        else status_text
+    )
+    with st.container(border=True):
+        st.caption(
+            "Bearish Continuation only · "
+            f"BTC 1H bearish {'required' if plus5_status['require_btc_1h_bearish'] else 'not required'} · "
+            f"15m RSI {plus5_status['minimum_15m_rsi']:.0f}–"
+            f"{plus5_status['maximum_15m_rsi']:.0f} · "
+            f"{plus5_status['leverage']}x leverage · fixed +"
+            f"{plus5_status['gross_take_profit_pct']:.1f}% / −"
+            f"{plus5_status['gross_stop_loss_pct']:.1f}% gross-ROI exits · "
+            "trailing stop disabled · live trading disabled."
+        )
+        with st.container(horizontal=True):
+            st.metric("Portfolio engine", portfolio_status, border=True)
+            st.metric("Leverage", f"{plus5_status['leverage']}x", border=True)
+            st.metric("Open positions", plus5_status["position_count"], border=True)
+        with st.container(horizontal=True):
+            st.metric("Completed trades", plus5_status["completed_trades"], border=True)
+            st.metric(
+                "Win rate",
+                f"{plus5_status['win_rate_pct']:.1f}%",
+                border=True,
+            )
+            st.metric("Net P&L", f"${plus5_status['net_pnl']:.4f}", border=True)
 
 st.subheader("Verified paper performance")
 curve = realized_pnl_curve(
@@ -130,6 +175,7 @@ if curve["closed_at"].notna().any():
         fig,
         width="stretch",
         config={"displayModeBar": False, "responsive": True},
+        alt="Cumulative finalized net P&L in the main paper account",
     )
 else:
     st.info(

@@ -10,7 +10,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 
-from .storage import DATABASE_NAMES, DATA_DIR
+from .storage import DATABASE_NAMES, DATA_DIR, OPTIONAL_DATABASE_NAMES
 
 
 _SNAPSHOT_ID = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
@@ -37,8 +37,12 @@ def restore_snapshot(snapshot_dir: str | Path, target_dir: str | Path = DATA_DIR
     for name in DATABASE_NAMES:
         record = database_records.get(name)
         source_path = snapshot / name
-        if not record or not source_path.is_file():
+        if not record:
+            if name in OPTIONAL_DATABASE_NAMES:
+                continue
             raise ValueError(f"snapshot is missing required database {name}")
+        if not source_path.is_file():
+            raise ValueError(f"snapshot is missing database file {name}")
         if _sha256(source_path) != record.get("sha256"):
             raise ValueError(f"snapshot checksum mismatch for {name}")
         source = sqlite3.connect(
@@ -69,6 +73,8 @@ def restore_snapshot(snapshot_dir: str | Path, target_dir: str | Path = DATA_DIR
     staging.mkdir(mode=0o700)
     try:
         for name in DATABASE_NAMES:
+            if name not in database_records:
+                continue
             shutil.copyfile(snapshot / name, staging / name)
             os.chmod(staging / name, 0o600)
         shutil.copyfile(manifest_path, staging / "snapshot_manifest.json")
@@ -95,7 +101,7 @@ def main() -> None:
     parser.add_argument("--target-dir", default=str(DATA_DIR))
     args = parser.parse_args()
     restore_snapshot(args.snapshot_dir, args.target_dir)
-    print("All seven strategy databases and research stores were restored safely.")
+    print("All databases in the verified snapshot were restored safely.")
 
 
 if __name__ == "__main__":

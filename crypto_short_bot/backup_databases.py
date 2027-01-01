@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .storage import DATABASE_NAMES, DATA_DIR
+from .storage import DATABASE_NAMES, DATA_DIR, OPTIONAL_DATABASE_NAMES
 
 
 _SNAPSHOT_ID = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
@@ -70,6 +70,8 @@ def create_snapshot(
         for name in DATABASE_NAMES:
             source_path = DATA_DIR / name
             if not source_path.is_file():
+                if name in OPTIONAL_DATABASE_NAMES:
+                    continue
                 raise FileNotFoundError(f"required database is missing: {name}")
             destination_path = staging / name
             source = sqlite3.connect(

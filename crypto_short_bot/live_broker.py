@@ -1,7 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-from .storage import data_path
+from .storage import connect_database, data_path
 from .exchange import ExchangeClient
 from .order_manager import OrderManager
 
@@ -15,7 +15,7 @@ class LiveBroker:
         self.exchange = exchange
         self.orders = OrderManager(exchange)
         path = path or data_path("crypto_short_bot.db")
-        self.connection = sqlite3.connect(str(path), check_same_thread=False)
+        self.connection = connect_database(path, check_same_thread=False)
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS live_position "
             "(id INTEGER PRIMARY KEY CHECK (id = 1), symbol TEXT, entry_price REAL, "

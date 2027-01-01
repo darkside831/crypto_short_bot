@@ -18,7 +18,7 @@ from .research_strategies import (
     candles_frame,
     config_hash,
 )
-from .storage import data_path
+from .storage import connect_database, connect_read_only_database, data_path
 
 
 HYPOTHESIS_ID = "e_higher_timeframe_trend_continuation_v1"
@@ -159,9 +159,8 @@ def freeze_configuration(
     """Persist the immutable protocol before reading forward outcomes."""
     digest = configuration_hash(config)
     frozen_at = frozen_at or datetime.now(timezone.utc).isoformat()
-    connection = sqlite3.connect(str(database_path), timeout=30)
+    connection = connect_database(database_path)
     try:
-        connection.execute("PRAGMA busy_timeout=30000")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS research_hypothesis_freezes ("
             "hypothesis_id TEXT PRIMARY KEY, config_json TEXT NOT NULL, "
@@ -215,9 +214,8 @@ def freeze_configuration(
 
 def _read_market_data() -> tuple[dict[str, pd.DataFrame], str, dict]:
     uri = f"{SOURCE_DATABASE.resolve().as_uri()}?mode=ro"
-    connection = sqlite3.connect(uri, uri=True, timeout=30)
+    connection = connect_read_only_database(SOURCE_DATABASE)
     try:
-        connection.execute("BEGIN")
         rows = connection.execute(
             "SELECT symbol,timestamp,open,high,low,close,volume "
             "FROM historical_ohlcv WHERE timeframe='15m' "
@@ -1140,9 +1138,8 @@ def run_hypothesis() -> dict:
 
 def _append_report(report: dict) -> str:
     run_id = str(uuid.uuid4())
-    connection = sqlite3.connect(str(HYPOTHESIS_DATABASE), timeout=30)
+    connection = connect_database(HYPOTHESIS_DATABASE)
     try:
-        connection.execute("PRAGMA busy_timeout=30000")
         row = connection.execute(
             "SELECT config_sha256 FROM research_hypothesis_freezes "
             "WHERE hypothesis_id=?",

@@ -7,18 +7,14 @@ from typing import Iterable
 
 import pandas as pd
 
+from .storage import connect_read_only_database
+
 
 def _read_only_database(path: str | Path) -> sqlite3.Connection | None:
     resolved = Path(path)
     if not resolved.is_file():
         return None
-    connection = sqlite3.connect(
-        f"{resolved.resolve().as_uri()}?mode=ro",
-        uri=True,
-        timeout=30,
-    )
-    connection.execute("PRAGMA busy_timeout=30000")
-    connection.execute("PRAGMA query_only=ON")
+    connection = connect_read_only_database(resolved)
     connection.row_factory = sqlite3.Row
     return connection
 

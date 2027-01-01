@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 
 from crypto_short_bot import backup_databases, cloud_worker, restore_databases
-from crypto_short_bot.storage import DATABASE_NAMES, _latest_snapshot
+from crypto_short_bot.storage import (
+    DATABASE_NAMES,
+    OPTIONAL_DATABASE_NAMES,
+    REQUIRED_DATABASE_NAMES,
+    _latest_snapshot,
+)
 from crypto_short_bot.sync_cloud_data import (
     _ssh_environment,
     _validate_remote_path,
@@ -76,6 +81,49 @@ def test_snapshot_selector_uses_newest_complete_manifest(tmp_path):
     assert _latest_snapshot(tmp_path) == newer.resolve()
 
 
+def test_legacy_snapshot_without_optional_portfolio_remains_usable(tmp_path):
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    for name in REQUIRED_DATABASE_NAMES:
+        (legacy / name).touch()
+    (legacy / "snapshot_manifest.json").write_text(
+        json.dumps(
+            {
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "databases": {name: {} for name in REQUIRED_DATABASE_NAMES},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert OPTIONAL_DATABASE_NAMES
+    assert _latest_snapshot(tmp_path) == legacy.resolve()
+
+
+def test_snapshot_backup_and_restore_allow_missing_optional_portfolio(
+    tmp_path,
+    monkeypatch,
+):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    for name in REQUIRED_DATABASE_NAMES:
+        connection = sqlite3.connect(source_dir / name)
+        connection.execute("CREATE TABLE sample(value TEXT)")
+        connection.execute("INSERT INTO sample VALUES (?)", (name,))
+        connection.commit()
+        connection.close()
+    monkeypatch.setattr(backup_databases, "DATA_DIR", source_dir)
+
+    snapshot = backup_databases.create_snapshot(tmp_path / "backups")
+    target_dir = tmp_path / "cloud-data"
+    target_dir.mkdir()
+    restore_databases.restore_snapshot(snapshot, target_dir)
+
+    assert {
+        path.name for path in target_dir.glob("*.db")
+    } == set(REQUIRED_DATABASE_NAMES)
+
+
 def test_all_runtime_databases_follow_configured_local_data_directory(tmp_path):
     project = Path(__file__).resolve().parents[1]
     environment = os.environ.copy()
@@ -85,12 +133,14 @@ def test_all_runtime_databases_follow_configured_local_data_directory(tmp_path):
         "from crypto_short_bot.engine_process import LOCK_PATH; "
         "from crypto_short_bot.research_portfolio import RESEARCH_DATABASES; "
         "from crypto_short_bot.research_strategy_engine import _DATA_PATH; "
-        "from crypto_short_bot.strategy_forward import STRATEGY_DATABASES; "
+        "from crypto_short_bot.strategy_forward import "
+        "PLUS5_FORWARD_DATABASE, STRATEGY_DATABASES; "
         "from crypto_short_bot.storage import DATA_DIR; "
         "print(json.dumps({'root': str(DATA_DIR), "
         "'engine_lock': str(LOCK_PATH), "
         "'main_data': str(_DATA_PATH), "
         "'forward': [str(path) for path in STRATEGY_DATABASES.values()], "
+        "'plus5': str(PLUS5_FORWARD_DATABASE), "
         "'research': [str(path) for path in RESEARCH_DATABASES.values()]}))"
     )
     result = subprocess.run(
@@ -109,6 +159,7 @@ def test_all_runtime_databases_follow_configured_local_data_directory(tmp_path):
     assert paths["engine_lock"].startswith(root)
     assert paths["main_data"].startswith(root)
     assert all(path.startswith(root) for path in paths["forward"])
+    assert paths["plus5"].startswith(root)
     assert all(path.startswith(root) for path in paths["research"])
 
 

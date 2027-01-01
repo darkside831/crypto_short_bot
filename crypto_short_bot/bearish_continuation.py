@@ -8,6 +8,55 @@ from .models import Candidate
 from .scanner import candles_to_frame
 
 
+def rsi_in_range(
+    candles: list[list],
+    minimum: float,
+    maximum: float,
+) -> bool:
+    frame = candles_to_frame(candles)
+    if len(frame) < 15:
+        return False
+    current_rsi = float(rsi(frame["close"], 14).iloc[-1])
+    return bool(np.isfinite(current_rsi) and minimum <= current_rsi <= maximum)
+
+
+def btc_bearish_hourly_context(candles: list[list]) -> bool:
+    """Use only complete UTC hours built from four contiguous 15-minute candles."""
+    frame = candles_to_frame(candles)
+    if frame.empty:
+        return False
+
+    hourly_rows: dict[int, list[tuple[int, float]]] = {}
+    for timestamp, close in frame[["timestamp", "close"]].itertuples(
+        index=False,
+        name=None,
+    ):
+        candle_timestamp = int(timestamp)
+        hour_start = candle_timestamp // 3_600_000 * 3_600_000
+        hourly_rows.setdefault(hour_start, []).append(
+            (candle_timestamp, float(close))
+        )
+
+    hourly_closes = []
+    for hour_start, rows in sorted(hourly_rows.items()):
+        rows.sort()
+        if (
+            len(rows) == 4
+            and [timestamp for timestamp, _ in rows]
+            == [hour_start + offset * 900_000 for offset in range(4)]
+        ):
+            hourly_closes.append(rows[-1][1])
+
+    if len(hourly_closes) < 21:
+        return False
+    hourly_close = hourly_closes[-1]
+    hourly_ema21 = float(ema(pd.Series(hourly_closes), 21).iloc[-1])
+    return bool(
+        np.isfinite(hourly_ema21)
+        and hourly_close < hourly_ema21
+    )
+
+
 def btc_bearish_context(candles: list[list]) -> bool:
     frame = candles_to_frame(candles)
     if len(frame) < 60:

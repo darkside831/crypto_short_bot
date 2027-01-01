@@ -8,6 +8,7 @@ from .risk import RiskManager
 from .runtime_state import RuntimeState
 from .trailing_stop import calculate_realized_net_pnl
 from .history import TradeHistory
+from .exchange import MarketSymbolUnavailable
 
 
 def estimate_paper_costs(
@@ -331,37 +332,85 @@ class PaperPositionMonitor:
         )
         return self._finish_pending_exit(updated, reason, trigger_price)
 
+    def reconcile_unavailable_position(self, error: Exception) -> bool:
+        with self.operation_lock:
+            position = self.broker.get_position()
+            if not position:
+                return False
+            trade_id = position["position_id"]
+            if self.history.has_trade_id(trade_id):
+                self.broker.close_position(trade_id)
+            else:
+                self.broker.reconcile_unavailable_position(
+                    trade_id,
+                    f"{type(error).__name__}: {error}",
+                )
+        safe_error = f"{type(error).__name__}: {error}"
+        self.runtime.log_execution_error(
+            f"Paper position reconciled with unknown P&L: {safe_error}"
+        )
+        self.runtime.update_status(
+            "running",
+            "paper",
+            "Unavailable-market paper position closed at its last saved mark; "
+            "realized P&L remains unknown",
+            safe_error,
+        )
+        return True
+
+    def _report_monitor_error(self, error: Exception) -> None:
+        message = f"Paper position monitor: {type(error).__name__}: {error}"
+        try:
+            self.runtime.log_execution_error(message)
+        except Exception as logging_error:
+            print(
+                f"Unable to log paper monitor error: "
+                f"{type(logging_error).__name__}: {logging_error}; {message}",
+                flush=True,
+            )
+        try:
+            self.runtime.update_status(
+                "running",
+                "paper",
+                "Paper position monitoring is retrying after an error",
+                message,
+            )
+        except Exception as status_error:
+            print(
+                f"Unable to persist paper monitor status: "
+                f"{type(status_error).__name__}: {status_error}",
+                flush=True,
+            )
+
     def run(self) -> None:
         while not self.stop_event.is_set():
-            if (
-                self.shutdown_when_flat.is_set()
-                and not self.broker.get_position()
-            ) or (
-                self.runtime.get_status() == "stopped"
-                and not self.broker.get_position()
-            ):
-                return
-            if self.broker.get_position():
-                try:
-                    self.monitor_once()
-                except Exception as exc:
-                    self.runtime.log_execution_error(
-                        f"Paper position monitor: {type(exc).__name__}: {exc}"
-                    )
-                    self.runtime.update_status(
-                        "running",
-                        "paper",
-                        "Fresh protective monitor price unavailable; open paper position preserved",
-                        f"{type(exc).__name__}: {exc}; no new entries while price is unavailable",
-                    )
-            if (
-                self.shutdown_when_flat.is_set()
-                and not self.broker.get_position()
-            ) or (
-                self.runtime.get_status() == "stopped"
-                and not self.broker.get_position()
-            ):
-                return
+            try:
+                position = self.broker.get_position()
+                if (
+                    self.shutdown_when_flat.is_set()
+                    and not position
+                ) or (
+                    self.runtime.get_status() == "stopped"
+                    and not position
+                ):
+                    return
+                if position:
+                    try:
+                        self.monitor_once()
+                    except MarketSymbolUnavailable as exc:
+                        self.reconcile_unavailable_position(exc)
+                    except Exception as exc:
+                        self._report_monitor_error(exc)
+                if (
+                    self.shutdown_when_flat.is_set()
+                    and not self.broker.get_position()
+                ) or (
+                    self.runtime.get_status() == "stopped"
+                    and not self.broker.get_position()
+                ):
+                    return
+            except Exception as exc:
+                self._report_monitor_error(exc)
             self.stop_event.wait(self.interval)
 
     def request_shutdown_when_flat(self) -> None:

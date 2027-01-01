@@ -243,6 +243,66 @@ def test_exchange_retries_transient_failures_with_bounded_jitter(
     ]
 
 
+def test_market_and_ticker_snapshot_timeouts_retry_with_backoff(
+    monkeypatch,
+    tmp_path,
+):
+    import crypto_short_bot.exchange as exchange_module
+
+    class RequestTimeout(Exception):
+        pass
+
+    class ClientStub:
+        def __init__(self, _options):
+            self.markets = {}
+            self.market_calls = 0
+            self.ticker_calls = 0
+
+        def load_markets(self):
+            self.market_calls += 1
+            if self.market_calls == 1:
+                raise RequestTimeout("market list timeout")
+            self.markets = {
+                "BTC/USDT:USDT": {
+                    "symbol": "BTC/USDT:USDT",
+                    "swap": True,
+                    "active": True,
+                }
+            }
+            return self.markets
+
+        def fetch_tickers(self):
+            self.ticker_calls += 1
+            if self.ticker_calls == 1:
+                raise RequestTimeout("ticker snapshot timeout")
+            return {"BTC/USDT:USDT": {"last": 100.0}}
+
+    class CCXTStub:
+        bingx = ClientStub
+
+    CCXTStub.RequestTimeout = RequestTimeout
+    CCXTStub.NetworkError = RequestTimeout
+    monkeypatch.setattr(exchange_module, "ccxt", CCXTStub)
+    sleeps = []
+
+    client = ExchangeClient(
+        market_cache_path=tmp_path / "retry-market-list.db",
+        max_retries=3,
+        retry_base_seconds=0.01,
+        retry_max_seconds=0.02,
+        sleep=sleeps.append,
+        jitter=lambda _low, _high: 0.0,
+    )
+    tickers = client.fetch_tickers()
+
+    assert client.exchange.market_calls == 2
+    assert client.exchange.ticker_calls == 2
+    assert tickers["BTC/USDT:USDT"]["last"] == 100.0
+    assert len(sleeps) == 2
+    assert all(0 < delay <= 0.02 for delay in sleeps)
+    assert client._connectivity_state == "CONNECTED"
+
+
 def test_symbol_lookup_failure_falls_back_to_fresh_ticker_snapshot(
     monkeypatch,
     tmp_path,
@@ -284,6 +344,83 @@ def test_symbol_lookup_failure_falls_back_to_fresh_ticker_snapshot(
 
     assert ticker["last"] == 48813.9
     assert states[-1][0] == "CONNECTED"
+
+
+def test_missing_symbol_in_fresh_market_list_is_classified_as_unavailable(
+    monkeypatch,
+    tmp_path,
+):
+    import crypto_short_bot.exchange as exchange_module
+
+    class BadSymbol(Exception):
+        pass
+
+    class ClientStub:
+        def __init__(self, _options):
+            self.markets = {}
+
+        def load_markets(self):
+            self.markets = {
+                "BTC/USDT:USDT": {
+                    "symbol": "BTC/USDT:USDT",
+                    "active": True,
+                }
+            }
+            return self.markets
+
+        def fetch_ticker(self, _symbol):
+            raise BadSymbol("unknown market symbol")
+
+        def fetch_tickers(self):
+            return {"BTC/USDT:USDT": {"last": 100.0}}
+
+    class CCXTStub:
+        bingx = ClientStub
+    CCXTStub.BadSymbol = BadSymbol
+
+    monkeypatch.setattr(exchange_module, "ccxt", CCXTStub)
+    client = ExchangeClient(
+        market_cache_path=tmp_path / "fresh-markets.db",
+        max_retries=1,
+    )
+
+    try:
+        client.fetch_ticker("DELISTED/USDT:USDT")
+    except exchange_module.MarketSymbolUnavailable:
+        pass
+    else:
+        raise AssertionError("a symbol absent from fresh markets was not rejected")
+
+
+def test_market_load_timeout_does_not_abort_paper_client_startup(
+    monkeypatch,
+    tmp_path,
+):
+    import crypto_short_bot.exchange as exchange_module
+
+    class RequestTimeout(Exception):
+        pass
+
+    class ClientStub:
+        def __init__(self, _options):
+            self.markets = {}
+
+        def load_markets(self):
+            raise RequestTimeout("market endpoint timeout")
+
+    class CCXTStub:
+        bingx = ClientStub
+    CCXTStub.RequestTimeout = RequestTimeout
+    CCXTStub.NetworkError = RequestTimeout
+
+    monkeypatch.setattr(exchange_module, "ccxt", CCXTStub)
+    client = ExchangeClient(
+        market_cache_path=tmp_path / "offline-markets.db",
+        max_retries=1,
+        sleep=lambda _delay: None,
+    )
+
+    assert client._connectivity_state == "OFFLINE"
 
 
 def test_market_metadata_cache_fallback_does_not_cache_prices(
@@ -355,3 +492,51 @@ def test_market_metadata_cache_fallback_does_not_cache_prices(
         pass
     else:
         raise AssertionError("fresh ticker failure must not use a cached price")
+
+
+def test_recent_cached_markets_are_not_treated_as_live_confirmation(
+    monkeypatch,
+    tmp_path,
+):
+    import json
+    import sqlite3
+    import time
+    import crypto_short_bot.exchange as exchange_module
+
+    cache_path = tmp_path / "recent-metadata.db"
+    connection = sqlite3.connect(cache_path)
+    connection.execute(
+        "CREATE TABLE market_metadata_cache "
+        "(exchange_id TEXT PRIMARY KEY, fetched_at REAL NOT NULL, markets_json TEXT NOT NULL)"
+    )
+    connection.execute(
+        "INSERT INTO market_metadata_cache VALUES ('bingx', ?, ?)",
+        (
+            time.time() - 10 * 60,
+            json.dumps({"BTC/USDT:USDT": {"symbol": "BTC/USDT:USDT"}}),
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    class ClientStub:
+        def __init__(self, _options):
+            self.markets = None
+
+        def set_markets(self, markets):
+            self.markets = markets
+
+        def load_markets(self):
+            raise TimeoutError("BingX unavailable")
+
+    class CCXTStub:
+        bingx = ClientStub
+
+    monkeypatch.setattr(exchange_module, "ccxt", CCXTStub)
+    client = ExchangeClient(
+        market_cache_path=cache_path,
+        max_retries=1,
+        sleep=lambda _delay: None,
+    )
+
+    assert client.market_metadata_stale

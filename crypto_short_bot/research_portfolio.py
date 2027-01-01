@@ -16,7 +16,7 @@ from .research_strategies import (
     STRATEGY_G,
     config_hash,
 )
-from .storage import DATA_DIR, data_path
+from .storage import DATA_DIR, connect_database, data_path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -69,11 +69,8 @@ class ResearchPortfolio:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.config = dict(config)
         self.lock = threading.RLock()
-        self.connection = sqlite3.connect(
-            str(self.path), check_same_thread=False, timeout=30
-        )
+        self.connection = connect_database(self.path, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA busy_timeout=30000")
         self._create_schema()
         self._freeze_config()
 

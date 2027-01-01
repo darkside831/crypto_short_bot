@@ -1,8 +1,11 @@
+import sqlite3
+
 import pytest
 
 from crypto_short_bot.history import TradeHistory
 from crypto_short_bot.paper_broker import PaperBroker
 from crypto_short_bot.paper_monitor import PaperPositionMonitor, estimate_paper_costs
+from crypto_short_bot.exchange import MarketSymbolUnavailable
 from crypto_short_bot.risk import RiskManager
 from crypto_short_bot.runtime_state import RuntimeState
 
@@ -53,6 +56,86 @@ class FakeExchange:
             "source": "mock funding response",
             "coverage": {"settlement_count": 1, "missing_count": 0},
         }
+
+
+def test_monitor_archives_unavailable_symbol_without_blocking_paper_entries(tmp_path):
+    database = tmp_path / "unavailable-reconcile.db"
+    history = TradeHistory(database)
+    risk = RiskManager(CONFIG, database)
+    broker = PaperBroker(database)
+    runtime = RuntimeState(database)
+    position = broker.open_short("DELISTED/USDT:USDT", 100.0, 8.0, 5, 5.0)
+    broker.update_with_decision(100.2, 5.0, 0.6)
+    monitor = PaperPositionMonitor(
+        CONFIG,
+        FakeExchange([]),
+        broker,
+        history,
+        risk,
+        runtime,
+    )
+
+    assert monitor.reconcile_unavailable_position(
+        MarketSymbolUnavailable("symbol is absent from fresh market list")
+    )
+
+    assert broker.get_position() is None
+    assert history.recent() == []
+    reconciliation = broker.connection.execute(
+        "SELECT position_id,symbol,entry_price,last_observed_price,reason,"
+        "accounting_status,position_json "
+        "FROM paper_position_reconciliations"
+    ).fetchone()
+    assert reconciliation[:5] == (
+        position["position_id"],
+        "DELISTED/USDT:USDT",
+        100.0,
+        100.2,
+        "MarketSymbolUnavailable: symbol is absent from fresh market list",
+    )
+    assert reconciliation[5] == "UNRESOLVED_MARKET_UNAVAILABLE"
+    assert '"entry_price": 100.0' in reconciliation[6]
+    assert risk.active_capital == pytest.approx(8.0)
+    assert risk.daily_realized_pnl == 0.0
+    assert risk.can_enter() == (True, "")
+
+
+def test_monitor_run_survives_database_error_while_checking_position(tmp_path):
+    database = tmp_path / "monitor-retry.db"
+    history = TradeHistory(database)
+    risk = RiskManager(CONFIG, database)
+    runtime = RuntimeState(database)
+
+    class FlakyBroker:
+        calls = 0
+
+        def get_position(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return None
+
+    class NoWaitEvent:
+        def is_set(self):
+            return False
+
+        def wait(self, _interval):
+            return False
+
+    broker = FlakyBroker()
+    monitor = PaperPositionMonitor(
+        CONFIG,
+        FakeExchange([]),
+        broker,
+        history,
+        risk,
+        runtime,
+        stop_event=NoWaitEvent(),
+    )
+    monitor.run()
+
+    assert broker.calls == 2
+    assert runtime.recent_execution_errors()
 
 
 def test_monitor_unavailable_price_preserves_position_and_does_not_mark_bot_error(

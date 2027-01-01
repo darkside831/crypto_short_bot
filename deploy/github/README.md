@@ -10,13 +10,22 @@ private repository branch between scheduled runs.
 The workflow stores only these files on the `research-state` branch:
 
 - `market_pressure.db` — research observations, outcomes, and recovery causes
+- `strategy_plus5_cloud.db` — isolated, paper-only Plus5 forward simulation
 - `snapshot_manifest.json` — collection timestamp, status, and database checksum
-- `frozen_config.json` — the original frozen RVOL definition, hash, and timestamp
+- `frozen_config.json` — the original RVOL freeze plus the independent Plus5
+  strategy freeze and hashes
 
 Every successful or partially successful run appends a commit to that branch.
-The SQLite database itself retains its full research history; Git also retains
-earlier snapshots. Strategy databases, account databases, local `config.json`,
-credentials, and live-trading code are not copied to the state branch.
+The SQLite databases retain their research and simulation history; Git also
+retains earlier snapshots. The Plus5 worker runs once per Actions job (not as a
+daemon), uses only public BingX data, and evaluates every newly completed
+15-minute candle's High/Low for stop/target exits. If both levels were touched
+in one candle, the stop is recorded first. Its paper entry uses the completed
+signal candle close and the frozen fee/slippage assumptions. Funding is not
+available in this bounded worker and is excluded from its reported net P&L.
+Strategy/account databases other than this isolated cloud simulation, local
+`config.json`, credentials, and live-trading code are never copied to the state
+branch.
 
 The GitHub repository must be **private** and dedicated to this one
 Linux-slim workflow. Keep access limited to trusted users:
@@ -69,9 +78,10 @@ that require a human review for its automated commits.
    remaining included usage. This monitor covers runs in this repository; it
    cannot see Actions use in other repositories or non-Actions products.
 6. Open **Actions → GitHub research collection → Run workflow** once to verify
-   setup. A later cron run is scheduled at minute 7 and 37 of each hour. The
-   first successful or partial run creates `research-state`; subsequent runs
-   restore its database and append new state commits.
+   setup. A later cron run is scheduled every 15 minutes (at :07, :22, :37,
+   and :52 UTC). The first successful or partial run creates `research-state`;
+   subsequent runs restore both research databases and append new state
+   commits.
 7. Verify an actual run is successful (or a reported partial-data run), then
    open `research-state` and check `snapshot_manifest.json` and
    `market_pressure.db`. Until this has happened, remote collection and
@@ -85,14 +95,15 @@ removed from the worker process environment.
 
 ## Schedule, retries, and allowance protection
 
-- The cron starts one collection every 30 minutes. GitHub may delay scheduled
-  jobs during high load.
+- The cron starts one bounded collection and Plus5 scan every 15 minutes.
+  GitHub may delay scheduled jobs during high load.
 - `concurrency` prevents overlapping collection runs. The job has an 8-minute
   timeout and uses `ubuntu-slim`.
-- CCXT's public client enables rate limiting; the worker uses bounded retry
-  settings. The existing outcome-recovery code requests genuine BingX 1-minute
-  candles and preserves unresolved horizons as missing rather than inventing
-  prices.
+- CCXT's public client enables rate limiting; both workers use bounded retry
+  settings. The market-pressure worker requests genuine BingX 1-minute candles
+  for outcome recovery and preserves unresolved horizons as missing rather
+  than inventing prices. The Plus5 worker requests public 15-minute candles and
+  records missing exit bars as errors rather than guessing an exit.
 - A usage guard estimates this repository's runner minutes over a conservative
   rolling 31-day window from GitHub Actions run records. At the configured budget, it disables the
   workflow before starting another market-data request. If usage cannot be
@@ -104,14 +115,19 @@ removed from the worker process environment.
   corresponds to about 4,500 runner-minutes in this repository. Approximate
   monthly usage for 30-minute scheduling is:
 
-  | Average billed job duration | Jobs per 30-day month | Approximate compute |
+  | Average billed job duration | Scheduled jobs per 30-day month | Approximate compute |
   | --- | ---: | ---: |
-  | 1 minute | 1,440 | $2.88 |
-  | 2 minutes | 1,440 | $5.76 |
-  | 3 minutes | 1,440 | $8.64 |
+  | 1 minute | 2,880 | $5.76 |
+  | 2 minutes | 2,880 | $11.52 |
+  | 3 minutes | 2,880 | $17.28 |
 
   These are estimates, not a promise: setup time, retries, runner billing
-  changes, and other account usage matter. See GitHub's [Actions billing
+  changes, and other account usage matter. The repository's $9 guard reserves
+  capacity for the configured 8-minute timeout and will disable the workflow
+  before the rolling estimate reaches its threshold; it cannot guarantee that
+  a 15-minute schedule runs all month. At the current Linux-slim estimate, the
+  guard represents about 4,500 total minutes, so the run count depends on
+  actual job duration. See GitHub's [Actions billing
   rules](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
   for current included usage and runner rates. A GitHub account without a payment
   method is blocked after included usage is consumed; still set the GitHub
@@ -125,28 +141,31 @@ removed from the worker process environment.
 ## Import a snapshot into the Windows dashboard
 
 Install GitHub CLI and sign in to the same GitHub account that can read the
-private repository. Then start the existing dashboard:
+private repository. After at least one successful workflow run, import the
+latest verified Plus5 snapshot. This stores it in a separate cache; it does not
+overwrite the local paper portfolio or trading databases:
 
 ```powershell
 gh auth login --hostname github.com --web
 gh auth setup-git
-$env:CRYPTO_SHORT_BOT_GITHUB_REPO = "OWNER/REPOSITORY"
 cd "C:\New folder\crypto_short_bot"
+python -m crypto_short_bot.sync_cloud_data --from-github --repository OWNER/REPOSITORY
 python -m streamlit run app.py --server.address 127.0.0.1
 ```
 
-In **Market Research**, submit the **Import latest snapshot** form with
-`OWNER/REPOSITORY`. The dashboard downloads the `research-state` branch with
-GitHub CLI, verifies the manifest checksum and SQLite integrity, and keeps the
-snapshot in the user's local
-`%USERPROFILE%\.crypto-short-bot\github-research` cache. Select the imported
-snapshot as a read-only research source. It is visibly labeled as a snapshot,
-not a live connection.
+The command downloads the private `research-state` branch with GitHub CLI,
+verifies both database checksums, strategy freezes, and SQLite integrity, then
+keeps the snapshot in
+`%USERPROFILE%\.crypto-short-bot\github-research`. The Strategies page displays
+the imported cloud Plus5 results separately from the local Plus5 portfolio and
+labels them as a read-only snapshot, not a live connection. Repeat the command
+after later workflow runs to import newer results.
 
-Importing does not overwrite or merge `market_pressure.db`, trading history,
-paper accounts, or strategies. Local collection remains independent. Reconcile
-and merge records only through a separately reviewed process; do not copy the
-GitHub database over a local database.
+Importing does not overwrite or merge `market_pressure.db`,
+`strategy_plus5_forward.db`, trading history, paper accounts, or strategies.
+Local collection remains independent. Reconcile and merge records only
+through a separately reviewed process; do not copy the GitHub database over a
+local database.
 
 ## Tests and operational limitations
 

@@ -2,7 +2,7 @@ name: GitHub research collection
 
 on:
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -37,6 +37,10 @@ jobs:
           ACTIONS_RESEARCH_MONTHLY_BUDGET_USD: ${{ vars.ACTIONS_RESEARCH_MONTHLY_BUDGET_USD || '9.00' }}
         run: python -m crypto_short_bot.github_actions_budget
 
+      - name: Install research dependencies
+        if: steps.budget.outputs.continue == 'true'
+        run: python -m pip install --disable-pip-version-check .
+
       - name: Restore persisted research database
         if: steps.budget.outputs.continue == 'true'
         env:
@@ -52,8 +56,15 @@ jobs:
             git fetch --depth=1 origin refs/heads/research-state:refs/remotes/origin/research-state
             git show FETCH_HEAD:market_pressure.db > "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db"
             git show FETCH_HEAD:snapshot_manifest.json > "$RUNNER_TEMP/prior-research-state/snapshot_manifest.json"
+            cp "$RUNNER_TEMP/prior-research-state/snapshot_manifest.json" \
+              "$CRYPTO_SHORT_BOT_DATA_DIR/snapshot_manifest.json"
             git show FETCH_HEAD:frozen_config.json > "$RUNNER_TEMP/prior-research-state/frozen_config.json"
             cp "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" "$RUNNER_TEMP/prior-research-state/market_pressure.db"
+            if git cat-file -e FETCH_HEAD:strategy_plus5_cloud.db 2>/dev/null; then
+              git show FETCH_HEAD:strategy_plus5_cloud.db > "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db"
+              cp "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db" \
+                "$RUNNER_TEMP/prior-research-state/strategy_plus5_cloud.db"
+            fi
             python -c "from crypto_short_bot.github_research_store import verify_snapshot; verify_snapshot('$RUNNER_TEMP/prior-research-state')"
           elif [ "$branch_status" -eq 2 ]; then
             echo "No research-state branch exists; starting a separate research database."
@@ -61,10 +72,6 @@ jobs:
             echo "::error::Could not determine whether the research-state branch exists."
             exit "$branch_status"
           fi
-
-      - name: Install research dependencies
-        if: steps.budget.outputs.continue == 'true'
-        run: python -m pip install --disable-pip-version-check .
 
       - name: Collect one public BingX research snapshot
         id: collect
@@ -75,6 +82,18 @@ jobs:
           LIVE_TRADING_ACTIVATED: "0"
         run: |
           python -m crypto_short_bot.github_research_worker \
+            --data-dir "$CRYPTO_SHORT_BOT_DATA_DIR" \
+            --frozen-config deploy/github/frozen_config.json
+
+      - name: Run one bounded Plus5 cloud paper scan
+        id: plus5
+        if: steps.budget.outputs.continue == 'true'
+        continue-on-error: true
+        env:
+          CRYPTO_SHORT_BOT_DATA_DIR: ${{ runner.temp }}/crypto-short-bot-data
+          LIVE_TRADING_ACTIVATED: "0"
+        run: |
+          python -m crypto_short_bot.github_plus5_worker \
             --data-dir "$CRYPTO_SHORT_BOT_DATA_DIR" \
             --frozen-config deploy/github/frozen_config.json
 
@@ -100,13 +119,20 @@ jobs:
             git worktree add --orphan research-state "$publish_dir"
           fi
           cp "$CRYPTO_SHORT_BOT_DATA_DIR/market_pressure.db" "$publish_dir/market_pressure.db"
+          if [ -f "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db" ]; then
+            cp "$CRYPTO_SHORT_BOT_DATA_DIR/strategy_plus5_cloud.db" \
+              "$publish_dir/strategy_plus5_cloud.db"
+          fi
           cp "$CRYPTO_SHORT_BOT_DATA_DIR/snapshot_manifest.json" "$publish_dir/snapshot_manifest.json"
           cp "$CRYPTO_SHORT_BOT_DATA_DIR/frozen_config.json" "$publish_dir/frozen_config.json"
           git -C "$publish_dir" config user.name "github-actions[bot]"
           git -C "$publish_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C "$publish_dir" add -- market_pressure.db snapshot_manifest.json frozen_config.json
+          if [ -f "$publish_dir/strategy_plus5_cloud.db" ]; then
+            git -C "$publish_dir" add -- strategy_plus5_cloud.db
+          fi
           if ! git -C "$publish_dir" diff --cached --quiet; then
-            git -C "$publish_dir" commit -m "Update public research snapshot"
+            git -C "$publish_dir" commit -m "Update public research and Plus5 snapshots"
             git -C "$publish_dir" push origin research-state
           fi
 
@@ -114,4 +140,10 @@ jobs:
         if: always() && steps.budget.outputs.continue == 'true' && steps.collect.outcome == 'failure'
         run: |
           echo "::error::BingX collection did not complete successfully. Any verified partial records were persisted when possible."
+          exit 1
+
+      - name: Report Plus5 simulation failure
+        if: always() && steps.budget.outputs.continue == 'true' && steps.plus5.outcome == 'failure'
+        run: |
+          echo "::error::The bounded Plus5 scan failed. Its state was preserved if it passed manifest and integrity validation."
           exit 1

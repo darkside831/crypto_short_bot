@@ -11,7 +11,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .storage import data_path
+from .storage import connect_database, connect_read_only_database, data_path
 
 TIMEFRAMES = {
     "5m": 5 * 60_000,
@@ -564,17 +564,15 @@ class MarketPressureStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         if readonly:
-            self.connection = sqlite3.connect(
-                f"{self.path.resolve().as_uri()}?mode=ro",
-                uri=True,
+            self.connection = connect_read_only_database(
+                self.path,
                 check_same_thread=False,
-                timeout=30,
             )
         else:
-            self.connection = sqlite3.connect(
-                str(self.path), check_same_thread=False, timeout=30
+            self.connection = connect_database(
+                self.path,
+                check_same_thread=False,
             )
-        self.connection.execute("PRAGMA busy_timeout=30000")
         if readonly:
             required_tables = {
                 "market_observations",
@@ -598,7 +596,6 @@ class MarketPressureStore:
                 )
             self.connection.execute("PRAGMA query_only=ON")
             return
-        self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS market_observations (
@@ -1615,11 +1612,7 @@ class MarketPressureResearch:
 
     def _read_recent_top_losers(self) -> list[dict]:
         try:
-            connection = sqlite3.connect(
-                f"file:{self.runtime_db_path.resolve().as_posix()}?mode=ro",
-                uri=True,
-                timeout=5,
-            )
+            connection = connect_read_only_database(self.runtime_db_path)
             try:
                 row = connection.execute(
                     "SELECT last_scan,top_losers FROM scan_snapshot WHERE id=1"

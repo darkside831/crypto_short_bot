@@ -1,10 +1,12 @@
 import sqlite3
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 import json
 
-from .storage import data_path
+from .storage import connect_database, data_path
 from .credentials import redact_sensitive_text
 
 
@@ -46,12 +48,7 @@ class RuntimeState:
     def __init__(self, path: str | Path | None = None):
         path = path or data_path("crypto_short_bot.db")
         self.lock = threading.RLock()
-        self.connection = sqlite3.connect(
-            str(path),
-            check_same_thread=False,
-            timeout=30,
-        )
-        self.connection.execute("PRAGMA busy_timeout=30000")
+        self.connection = connect_database(path, check_same_thread=False)
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS runtime_control "
             "(id INTEGER PRIMARY KEY CHECK (id = 1), status TEXT NOT NULL)"
@@ -92,12 +89,29 @@ class RuntimeState:
         )
         self.connection.commit()
 
+    @contextmanager
+    def _bounded_write(self):
+        with self.lock:
+            self.connection.execute("PRAGMA busy_timeout=500")
+            try:
+                yield
+            finally:
+                self.connection.execute("PRAGMA busy_timeout=30000")
+
+    @staticmethod
+    def _report_write_failure(operation: str, error: sqlite3.Error) -> None:
+        print(
+            f"Unable to persist runtime {operation}: "
+            f"{type(error).__name__}: {redact_sensitive_text(error)}",
+            flush=True,
+        )
+
     def set_market_state(self, state: str, error: str = "") -> None:
         normalized = str(state).upper()
         if normalized not in {"CONNECTED", "RECONNECTING", "STALE DATA", "OFFLINE"}:
             raise ValueError("invalid market connectivity state")
         try:
-            with self.lock:
+            with self._bounded_write():
                 self.connection.execute(
                     "UPDATE market_connectivity SET state=?, "
                     "last_success=CASE WHEN ?='CONNECTED' THEN datetime('now') ELSE last_success END, "
@@ -109,11 +123,12 @@ class RuntimeState:
                     ),
                 )
                 self.connection.commit()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
             try:
                 self.connection.rollback()
             except sqlite3.Error:
                 pass
+            self._report_write_failure("market connectivity", exc)
 
     def market_connectivity(self) -> dict:
         with self.lock:
@@ -150,7 +165,7 @@ class RuntimeState:
             for item in candidates[:10]
         ]
         try:
-            with self.lock:
+            with self._bounded_write():
                 self.connection.execute(
                     "UPDATE scan_snapshot SET last_scan=?, next_scan=?, top_losers=?, "
                     "best_candidate=?, best_score=?, no_trade_reason=?, scanner_status=? WHERE id=1",
@@ -165,11 +180,12 @@ class RuntimeState:
                     ),
                 )
                 self.connection.commit()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
             try:
                 self.connection.rollback()
             except sqlite3.Error:
                 pass
+            self._report_write_failure("scan snapshot", exc)
 
     def scan_snapshot(self) -> dict:
         with self.lock:
@@ -194,29 +210,43 @@ class RuntimeState:
         }
 
     def log_execution_error(self, error: str) -> None:
-        try:
-            with self.lock:
-                self.connection.execute(
-                    "CREATE TABLE IF NOT EXISTS execution_errors "
-                    "(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT, error TEXT)"
-                )
-                self.connection.execute(
-                    "INSERT INTO execution_errors(occurred_at, error) VALUES (?, ?)",
-                    (
-                        datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                        redact_sensitive_text(error)[:500],
-                    ),
-                )
-                self.connection.execute(
-                    "DELETE FROM execution_errors WHERE id NOT IN "
-                    "(SELECT id FROM execution_errors ORDER BY id DESC LIMIT 20)"
-                )
-                self.connection.commit()
-        except sqlite3.Error:
+        safe_error = redact_sensitive_text(error)[:500]
+        last_error: sqlite3.Error | None = None
+        for attempt in range(3):
             try:
-                self.connection.rollback()
-            except sqlite3.Error:
-                pass
+                with self._bounded_write():
+                    self.connection.execute(
+                        "CREATE TABLE IF NOT EXISTS execution_errors "
+                        "(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT, error TEXT)"
+                    )
+                    self.connection.execute(
+                        "INSERT INTO execution_errors(occurred_at, error) VALUES (?, ?)",
+                        (
+                            datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                            safe_error,
+                        ),
+                    )
+                    self.connection.execute(
+                        "DELETE FROM execution_errors WHERE id NOT IN "
+                        "(SELECT id FROM execution_errors ORDER BY id DESC LIMIT 20)"
+                    )
+                    self.connection.commit()
+                return
+            except sqlite3.Error as exc:
+                last_error = exc
+                try:
+                    with self.lock:
+                        self.connection.rollback()
+                except sqlite3.Error:
+                    pass
+                if attempt < 2:
+                    time.sleep(0.05 * (attempt + 1))
+        if last_error is not None:
+            print(
+                f"Unable to persist execution error ({type(last_error).__name__}): "
+                f"{safe_error}",
+                flush=True,
+            )
 
     def recent_execution_errors(self) -> list[str]:
         try:
@@ -233,17 +263,18 @@ class RuntimeState:
         if status not in {"running", "paused", "stopped", "error"}:
             raise ValueError("invalid runtime status")
         try:
-            with self.lock:
+            with self._bounded_write():
                 self.connection.execute(
                     "UPDATE runtime_control SET status = ? WHERE id = 1",
                     (status,),
                 )
                 self.connection.commit()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
             try:
                 self.connection.rollback()
             except sqlite3.Error:
                 pass
+            self._report_write_failure("engine status", exc)
 
     def get_status(self) -> str:
         with self.lock:
@@ -260,7 +291,7 @@ class RuntimeState:
         rejection_reasons: str = "",
     ) -> None:
         try:
-            with self.lock:
+            with self._bounded_write():
                 self.connection.execute(
                     "UPDATE runtime_status SET bot_status=?, market_status=?, "
                     "current_opportunity=?, rejection_reasons=?, "
@@ -273,11 +304,12 @@ class RuntimeState:
                     ),
                 )
                 self.connection.commit()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
             try:
                 self.connection.rollback()
             except sqlite3.Error:
                 pass
+            self._report_write_failure("dashboard status", exc)
 
     def set_mode(self, mode: str) -> None:
         if mode not in {"paper", "controlled_live_test", "automatic_live"}:

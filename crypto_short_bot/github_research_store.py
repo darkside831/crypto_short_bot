@@ -12,10 +12,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .storage import connect_read_only_database
 
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SNAPSHOT_ID = re.compile(r"^research-[A-Za-z0-9T-]+-[a-f0-9]{8}$")
 _DATABASE_NAME = "market_pressure.db"
+_PLUS5_DATABASE_NAME = "strategy_plus5_cloud.db"
 _MANIFEST_NAME = "snapshot_manifest.json"
 _CONFIG_NAME = "frozen_config.json"
 
@@ -55,10 +57,38 @@ def verify_snapshot(snapshot_dir: str | Path) -> dict[str, Any]:
     config = load_frozen_config(config_path)
     if config.get("hypothesis_freeze") != manifest.get("hypothesis_freeze"):
         raise ValueError("snapshot hypothesis freeze does not match its config")
+    plus5_database = manifest.get("plus5_database")
+    plus5_freeze = manifest.get("plus5_strategy_freeze")
+    if plus5_database is not None or plus5_freeze is not None:
+        frozen_plus5 = config["plus5_strategy_freeze"]
+        expected_plus5_freeze = {
+            key: frozen_plus5[key]
+            for key in ("name", "config_hash", "frozen_at", "frozen_at_ms")
+        }
+        if plus5_freeze != expected_plus5_freeze:
+            raise ValueError("snapshot Plus5 freeze does not match its config")
+        plus5_path = snapshot / _PLUS5_DATABASE_NAME
+        if (
+            not isinstance(plus5_database, dict)
+            or plus5_database.get("file") != _PLUS5_DATABASE_NAME
+            or not plus5_path.is_file()
+        ):
+            raise ValueError("snapshot is missing strategy_plus5_cloud.db")
+        if plus5_path.stat().st_size != plus5_database.get("size_bytes"):
+            raise ValueError("cloud Plus5 database size does not match its manifest")
+        if _sha256(plus5_path) != plus5_database.get("sha256"):
+            raise ValueError("cloud Plus5 database checksum does not match its manifest")
+        if plus5_database.get("config_hash") != frozen_plus5["config_hash"]:
+            raise ValueError("cloud Plus5 database freeze hash does not match")
+        from .github_plus5_store import verify_cloud_database
 
-    connection = sqlite3.connect(
-        f"{database_path.as_uri()}?mode=ro", uri=True, timeout=30
-    )
+        verify_cloud_database(
+            plus5_path,
+            expected_config_hash=frozen_plus5["config_hash"],
+            expected_parameters=frozen_plus5["parameters"],
+        )
+
+    connection = connect_read_only_database(database_path)
     try:
         try:
             integrity = connection.execute("PRAGMA integrity_check").fetchone()
@@ -111,6 +141,11 @@ def list_imported_snapshots(cache_dir: str | Path | None = None) -> list[dict[st
                 "snapshot_id": manifest["snapshot_id"],
                 "created_at": manifest["created_at"],
                 "path": directory / _DATABASE_NAME,
+                "plus5_path": (
+                    directory / _PLUS5_DATABASE_NAME
+                    if (directory / _PLUS5_DATABASE_NAME).is_file()
+                    else None
+                ),
                 "manifest": manifest,
             }
         )
@@ -122,6 +157,7 @@ def import_latest_snapshot(
     *,
     cache_dir: str | Path | None = None,
     gh_executable: str = "gh",
+    require_plus5: bool = False,
 ) -> Path:
     repository_parts = repository.split("/")
     if (
@@ -169,6 +205,10 @@ def import_latest_snapshot(
                 + (detail or f"gh exited {result.returncode}")
             )
         manifest = verify_snapshot(staging)
+        if require_plus5 and not manifest.get("plus5_database"):
+            raise ValueError(
+                "the latest research-state snapshot does not contain Plus5 cloud data"
+            )
         target = root / manifest["snapshot_id"]
         if target.exists():
             existing = verify_snapshot(target)
@@ -176,12 +216,18 @@ def import_latest_snapshot(
                 raise FileExistsError(
                     "an imported snapshot with this ID already has different data"
                 )
+            if existing.get("plus5_database") != manifest.get("plus5_database"):
+                raise FileExistsError(
+                    "an imported snapshot with this ID already has different Plus5 data"
+                )
             return target
         git_metadata = staging / ".git"
         if git_metadata.exists():
             shutil.rmtree(git_metadata)
         for name in (_DATABASE_NAME, _MANIFEST_NAME, _CONFIG_NAME):
             (staging / name).chmod(0o600)
+        if manifest.get("plus5_database"):
+            (staging / _PLUS5_DATABASE_NAME).chmod(0o600)
         os.replace(staging, target)
         return target
     finally:

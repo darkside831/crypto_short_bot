@@ -9,11 +9,16 @@ import math
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .storage import data_path
+from .storage import connect_database, connect_read_only_database, data_path
+from .credentials import redact_sensitive_text
 try:
     import ccxt
 except ImportError:
     ccxt = None
+
+
+class MarketSymbolUnavailable(RuntimeError):
+    """Raised only when a fresh BingX market list confirms a symbol is absent."""
 
 
 def normalize_funding_history(
@@ -219,14 +224,21 @@ class ExchangeClient:
     def _set_connectivity(self, state: str, error: Exception | None = None) -> None:
         self._connectivity_state = state
         self.last_connectivity_error = (
-            f"{type(error).__name__}: {error}" if error else ""
+            f"{type(error).__name__}: {redact_sensitive_text(error)}" if error else ""
         )
         callback = getattr(self, "on_connectivity", None)
         if callable(callback):
-            callback(
-                state,
-                self.last_connectivity_error,
-            )
+            try:
+                callback(state, self.last_connectivity_error)
+            except Exception as exc:
+                print(
+                    "Unable to persist exchange connectivity state: "
+                    f"{type(exc).__name__}: {redact_sensitive_text(exc)}",
+                    flush=True,
+                )
+        if state != "CONNECTED":
+            detail = self.last_connectivity_error or "market data request failed"
+            print(f"BingX market data {state.lower()}: {detail}", flush=True)
 
     @staticmethod
     def _is_retryable(error: Exception) -> bool:
@@ -301,11 +313,7 @@ class ExchangeClient:
         if not self.market_cache_path.exists():
             return None
         try:
-            connection = sqlite3.connect(
-                f"file:{self.market_cache_path.resolve().as_posix()}?mode=ro",
-                uri=True,
-                timeout=5,
-            )
+            connection = connect_read_only_database(self.market_cache_path)
             try:
                 row = connection.execute(
                     "SELECT fetched_at, markets_json FROM market_metadata_cache "
@@ -329,9 +337,8 @@ class ExchangeClient:
     def _save_cached_markets(self, markets: dict) -> None:
         safe_markets = json.loads(json.dumps(markets, default=str))
         self.market_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(str(self.market_cache_path), timeout=10)
+        connection = connect_database(self.market_cache_path)
         try:
-            connection.execute("PRAGMA busy_timeout=10000")
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS market_metadata_cache "
                 "(exchange_id TEXT PRIMARY KEY, fetched_at REAL NOT NULL, "
@@ -369,7 +376,6 @@ class ExchangeClient:
                     <= self.market_cache_refresh_seconds
                 ):
                     self._install_cached_markets(cached[0])
-                    self.market_metadata_stale = False
                     return self.exchange.markets
             try:
                 load_markets = (
@@ -408,7 +414,22 @@ class ExchangeClient:
                 raise exc
             ticker = tickers.get(symbol)
             if ticker is None:
-                raise RuntimeError(f"symbol unavailable in BingX ticker response: {symbol}") from exc
+                if self.market_metadata_stale:
+                    try:
+                        self.load_markets(reload=True)
+                    except Exception:
+                        raise exc
+                market = (self.exchange.markets or {}).get(symbol)
+                if (
+                    not self.market_metadata_stale
+                    and (market is None or market.get("active") is False)
+                ):
+                    raise MarketSymbolUnavailable(
+                        f"symbol is absent from the current BingX market list: {symbol}"
+                    ) from exc
+                raise RuntimeError(
+                    f"symbol unavailable in BingX ticker response: {symbol}"
+                ) from exc
             return ticker
 
     def authenticate(self) -> dict:

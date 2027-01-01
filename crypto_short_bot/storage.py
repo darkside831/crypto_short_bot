@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from pathlib import Path
 
 
@@ -21,10 +22,15 @@ DATABASE_NAMES = (
     "strategy_e_forward.db",
     "strategy_f_forward.db",
     "strategy_g_forward.db",
+    "strategy_plus5_forward.db",
     "high_frequency_paper.db",
     "strategy_a_shadow.db",
     "strategy_b_shadow.db",
     "aggressive_paper.db",
+)
+OPTIONAL_DATABASE_NAMES = ("strategy_plus5_forward.db",)
+REQUIRED_DATABASE_NAMES = tuple(
+    name for name in DATABASE_NAMES if name not in OPTIONAL_DATABASE_NAMES
 )
 
 
@@ -46,10 +52,16 @@ def _latest_snapshot(cache_dir: Path) -> Path | None:
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             names = set(manifest.get("databases", {}))
-            if all(
+            required_databases_exist = all(
                 name in names and (candidate / name).is_file()
-                for name in DATABASE_NAMES
-            ):
+                for name in REQUIRED_DATABASE_NAMES
+            )
+            optional_databases_are_complete = all(
+                (candidate / name).is_file()
+                for name in OPTIONAL_DATABASE_NAMES
+                if name in names
+            )
+            if required_databases_exist and optional_databases_are_complete:
                 complete.append(
                     (str(manifest.get("created_at") or ""), candidate.resolve())
                 )
@@ -79,6 +91,50 @@ def data_path(name: str) -> Path:
     if Path(name).name != name or name in {".", ".."}:
         raise ValueError("database name must be a simple filename")
     return DATA_DIR / name
+
+
+def connect_database(
+    path: str | Path,
+    *,
+    check_same_thread: bool = True,
+) -> sqlite3.Connection:
+    connection = sqlite3.connect(
+        str(path),
+        check_same_thread=check_same_thread,
+        timeout=30.0,
+    )
+    try:
+        connection.execute("PRAGMA busy_timeout=30000")
+        if str(path) != ":memory:":
+            mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+            if not mode or str(mode[0]).lower() != "wal":
+                raise sqlite3.DatabaseError("could not enable SQLite WAL mode")
+            connection.execute("PRAGMA synchronous=NORMAL")
+        return connection
+    except Exception:
+        connection.close()
+        raise
+
+
+def connect_read_only_database(
+    path: str | Path,
+    *,
+    check_same_thread: bool = True,
+) -> sqlite3.Connection:
+    resolved = Path(path).resolve()
+    connection = sqlite3.connect(
+        f"{resolved.as_uri()}?mode=ro",
+        uri=True,
+        check_same_thread=check_same_thread,
+        timeout=30.0,
+    )
+    try:
+        connection.execute("PRAGMA busy_timeout=30000")
+        connection.execute("PRAGMA query_only=ON")
+        return connection
+    except Exception:
+        connection.close()
+        raise
 
 
 def remote_snapshot_manifest() -> dict | None:

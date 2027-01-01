@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .exchange import ExchangeClient
+from .github_plus5_config import validate_plus5_strategy_freeze
 from .market_pressure import (
     HIGH_RVOL_FALLING_5M_DEFINITION,
     MarketPressureResearch,
@@ -46,8 +47,10 @@ def load_frozen_config(path: str | Path) -> dict[str, Any]:
         "paper_slippage_bps",
         "paper_taker_fee_rate",
         "hypothesis_freeze",
+        "plus5_strategy_freeze",
     }
-    if set(config) != allowed:
+    required = allowed - {"plus5_strategy_freeze"}
+    if not required <= set(config) or not set(config) <= allowed:
         raise ValueError("research config contains unsupported fields")
     if config["exchange"] != "bingx":
         raise ValueError("the scheduled worker is restricted to public BingX data")
@@ -73,6 +76,8 @@ def load_frozen_config(path: str | Path) -> dict[str, Any]:
         raise ValueError("frozen hypothesis configuration hash does not match")
     if not isinstance(freeze.get("frozen_at_ms"), int) or not freeze.get("frozen_at"):
         raise ValueError("frozen hypothesis timestamp is invalid")
+    if "plus5_strategy_freeze" in config:
+        validate_plus5_strategy_freeze(config)
     return config
 
 
@@ -150,6 +155,30 @@ def write_snapshot_manifest(
         "hypothesis_freeze": _freeze_record(config),
         "collection": collection,
     }
+    previous_path = data_dir / "snapshot_manifest.json"
+    previous_plus5_db = data_dir / "strategy_plus5_cloud.db"
+    if previous_path.is_file() and previous_plus5_db.is_file():
+        previous_manifest = json.loads(
+            previous_path.read_text(encoding="utf-8")
+        )
+        frozen_plus5 = config.get("plus5_strategy_freeze", {})
+        previous_plus5_freeze = previous_manifest.get("plus5_strategy_freeze")
+        if (
+            previous_plus5_freeze
+            and previous_plus5_freeze.get("config_hash")
+            == frozen_plus5.get("config_hash")
+        ):
+            manifest["plus5_strategy_freeze"] = previous_plus5_freeze
+            manifest["plus5_database"] = {
+                "file": previous_plus5_db.name,
+                "size_bytes": previous_plus5_db.stat().st_size,
+                "sha256": _sha256(previous_plus5_db),
+                "config_hash": frozen_plus5["config_hash"],
+            }
+            if "plus5_simulation" in previous_manifest:
+                manifest["plus5_simulation"] = previous_manifest[
+                    "plus5_simulation"
+                ]
     path = data_dir / "snapshot_manifest.json"
     path.write_text(
         json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + "\n",

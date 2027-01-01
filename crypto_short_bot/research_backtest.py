@@ -25,7 +25,7 @@ from .research_strategies import (
     config_hash,
     resample_ohlcv,
 )
-from .storage import data_path
+from .storage import connect_read_only_database, data_path
 
 
 _BAR_MS = 15 * 60_000
@@ -940,9 +940,7 @@ def _close_pair(
 
 
 def _load_history(database_path: str | Path) -> dict[str, pd.DataFrame]:
-    connection = sqlite3.connect(
-        f"{Path(database_path).resolve().as_uri()}?mode=ro", uri=True
-    )
+    connection = connect_read_only_database(database_path)
     try:
         rows = connection.execute(
             "SELECT symbol,timestamp,open,high,low,close,volume "
@@ -962,9 +960,7 @@ def _load_history(database_path: str | Path) -> dict[str, pd.DataFrame]:
 
 
 def _extract_legacy_test_period(database_path: str | Path) -> dict | None:
-    connection = sqlite3.connect(
-        f"{Path(database_path).resolve().as_uri()}?mode=ro", uri=True
-    )
+    connection = connect_read_only_database(database_path)
     try:
         row = connection.execute(
             "SELECT report_json FROM strategy_backtest_runs ORDER BY id DESC LIMIT 1"
@@ -998,9 +994,7 @@ def _legacy_strategy_metrics(
     starting_capital: float,
     spread_bps: float,
 ) -> dict:
-    connection = sqlite3.connect(
-        f"{Path(report_db).resolve().as_uri()}?mode=ro", uri=True
-    )
+    connection = connect_read_only_database(report_db)
     try:
         row = connection.execute(
             "SELECT report_json FROM strategy_backtest_runs ORDER BY id DESC LIMIT 1"

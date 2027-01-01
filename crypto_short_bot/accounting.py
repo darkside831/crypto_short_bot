@@ -3,13 +3,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .storage import connect_read_only_database
 
 _TOLERANCE = 1e-8
 
 
 def _read_only_connection(path: str | Path) -> sqlite3.Connection:
-    database_uri = f"{Path(path).resolve().as_uri()}?mode=ro"
-    connection = sqlite3.connect(database_uri, uri=True, timeout=10)
+    connection = connect_read_only_database(path)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only=ON")
     connection.execute("BEGIN")

@@ -1,10 +1,11 @@
 import json
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .storage import data_path
+from .storage import connect_database, data_path
 
 _TRADE_COLUMNS = {
     "trade_id": "TEXT",
@@ -46,12 +47,8 @@ class TradeHistory:
     def __init__(self, path: str | Path | None = None):
         path = path or data_path("crypto_short_bot.db")
         self.path = Path(path)
-        self.connection = sqlite3.connect(
-            str(path),
-            check_same_thread=False,
-            timeout=30,
-        )
-        self.connection.execute("PRAGMA busy_timeout=30000")
+        self.lock = threading.RLock()
+        self.connection = connect_database(path, check_same_thread=False)
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS trades "
             "(closed_at TEXT, symbol TEXT, net_pnl REAL, entry REAL, exit REAL, "
@@ -80,9 +77,9 @@ class TradeHistory:
         net_pnl: float | None,
         entry: float,
         exit_price: float,
-        fees: float = 0.0,
+        fees: float | None = 0.0,
         funding: float | None = 0.0,
-        slippage: float = 0.0,
+        slippage: float | None = 0.0,
         *,
         trade_id: str | None = None,
         closed_at: str | None = None,
@@ -126,9 +123,9 @@ class TradeHistory:
             None if net_pnl is None else float(net_pnl),
             float(entry),
             float(exit_price),
-            float(fees),
+            None if fees is None else float(fees),
             None if funding is None else float(funding),
-            float(slippage),
+            None if slippage is None else float(slippage),
             trade_id,
             entry_at,
             entry_score,
@@ -158,7 +155,7 @@ class TradeHistory:
             funding_adjustment,
             accounting_status,
         )
-        with self.connection:
+        with self.lock, self.connection:
             self.connection.execute(
                 "INSERT OR IGNORE INTO trades "
                 "(closed_at, symbol, net_pnl, entry, exit, fees, funding, slippage, "
@@ -183,17 +180,19 @@ class TradeHistory:
         return int(row[0])
 
     def has_trade_id(self, trade_id: str) -> bool:
-        return self.connection.execute(
-            "SELECT 1 FROM trades WHERE trade_id=?",
-            (trade_id,),
-        ).fetchone() is not None
+        with self.lock:
+            return self.connection.execute(
+                "SELECT 1 FROM trades WHERE trade_id=?",
+                (trade_id,),
+            ).fetchone() is not None
 
     def statistics(self) -> dict:
-        rows = self.connection.execute(
-            "SELECT net_pnl, gross_pnl, estimated_expenses, "
-            "estimated_entry_fee, estimated_exit_fee, estimated_funding, "
-            "estimated_slippage, accounting_status FROM trades"
-        ).fetchall()
+        with self.lock:
+            rows = self.connection.execute(
+                "SELECT net_pnl, gross_pnl, estimated_expenses, "
+                "estimated_entry_fee, estimated_exit_fee, estimated_funding, "
+                "estimated_slippage, accounting_status FROM trades"
+            ).fetchall()
         known_pnl = [row[0] for row in rows if row[0] is not None]
         wins = sum(value > 0 for value in known_pnl)
         losses = sum(value < 0 for value in known_pnl)

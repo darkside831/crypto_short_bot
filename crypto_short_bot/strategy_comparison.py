@@ -54,7 +54,7 @@ from .indicators import ema, macd, rsi
 
 from .bearish_continuation import btc_bearish_context, score_bearish_continuation
 from .scanner import score_candidate
-from .storage import data_path
+from .storage import connect_database, data_path
 
 
 STRATEGY_A = "TOP LOSERS"
@@ -107,8 +107,7 @@ class OpenTrade:
 class BingXHistoryStore:
     def __init__(self, path: str | Path | None = None):
         path = path or data_path("crypto_short_bot.db")
-        self.connection = sqlite3.connect(str(path), timeout=30)
-        self.connection.execute("PRAGMA busy_timeout=30000")
+        self.connection = connect_database(path)
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS historical_ohlcv "
             "(symbol TEXT NOT NULL, timeframe TEXT NOT NULL, timestamp INTEGER NOT NULL, "

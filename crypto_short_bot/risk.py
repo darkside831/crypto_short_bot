@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .storage import data_path
+from .storage import connect_database, data_path
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -23,12 +23,7 @@ class RiskManager:
         self.config = config
         self.path = Path(path)
         self.lock = threading.RLock()
-        self.connection = sqlite3.connect(
-            str(self.path),
-            check_same_thread=False,
-            timeout=30,
-        )
-        self.connection.execute("PRAGMA busy_timeout=30000")
+        self.connection = connect_database(self.path, check_same_thread=False)
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS capital_state "
             "(id INTEGER PRIMARY KEY CHECK (id = 1), active_capital REAL, saved_profits REAL)"

@@ -3,6 +3,7 @@ import atexit
 import os
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
@@ -17,15 +18,20 @@ from .risk import RiskManager
 from .runtime_state import RuntimeState
 from .scanner import score_candidate
 from .bearish_continuation import (
+    btc_bearish_hourly_context,
     btc_bearish_context,
+    rsi_in_range,
     score_bearish_continuation,
 )
 from .controlled_live_test import ControlledLiveTest
 from .strategy_forward import (
     AggressiveForwardPaper,
     HighFrequencyPaperExperiment,
+    PLUS5_FORWARD_DATABASE,
     ShadowForwardPaper,
+    STRATEGY_D,
     StrategyForwardPaper,
+    plus5_forward_config,
 )
 from .research_strategy_engine import ResearchStrategySuite
 from .strategy_comparison import BingXHistoryStore
@@ -73,7 +79,7 @@ def scan_strategies_once(
     exchange: ExchangeClient,
     should_abort: Callable[[], bool] | None = None,
 ) -> tuple[list, list]:
-    candidates, forward_candidates, _ = scan_strategies_and_experiment_once(
+    candidates, forward_candidates, _, _ = scan_strategies_and_experiment_once(
         config,
         exchange,
         should_abort,
@@ -87,7 +93,7 @@ def scan_strategies_and_experiment_once(
     should_abort: Callable[[], bool] | None = None,
     *,
     high_frequency_universe_size: int = 0,
-) -> tuple[list, list, list]:
+) -> tuple[list, list, list, list]:
     """Score both paper strategies from one completed-candle market snapshot."""
     markets = exchange.load_markets()
     tickers = exchange.fetch_tickers()
@@ -123,7 +129,12 @@ def scan_strategies_and_experiment_once(
 
     losers.sort(key=lambda item: item[1])
     liquid.sort(reverse=True)
-    a_symbols = [symbol for symbol, _ in losers[:10]]
+    top_losers_enabled = bool(config.get("top_losers_enabled", True))
+    a_symbols = (
+        [symbol for symbol, _ in losers[:10]]
+        if top_losers_enabled
+        else []
+    )
     high_frequency_symbols = [
         symbol
         for symbol, _ in losers[:max(0, int(high_frequency_universe_size))]
@@ -204,10 +215,14 @@ def scan_strategies_and_experiment_once(
         scored_candidates[key] = candidate
         return candidate
 
-    candidates_a = [
-        candidate_for(symbol, change, False)
-        for symbol, change in losers[:10]
-    ]
+    candidates_a = (
+        [
+            candidate_for(symbol, change, False)
+            for symbol, change in losers[:10]
+        ]
+        if top_losers_enabled
+        else []
+    )
     candidates_b = [
         candidate_for(symbol, float(tickers[symbol].get("percentage") or 0), True)
         for _, symbol, _ in liquid[:20]
@@ -216,7 +231,46 @@ def scan_strategies_and_experiment_once(
         candidate_for(symbol, change, False)
         for symbol, change in losers[:max(0, int(high_frequency_universe_size))]
     ]
-    return candidates_a, candidates_b, high_frequency_candidates
+    plus5_candidates = []
+    plus5_config = config.get("plus5_net_roi_forward", {})
+    if plus5_config.get("enabled", False):
+        minimum_rsi = float(plus5_config["minimum_15m_rsi"])
+        maximum_rsi = float(plus5_config["maximum_15m_rsi"])
+        require_btc_1h_bearish = bool(
+            plus5_config.get("require_btc_1h_bearish", True)
+        )
+        btc_1h_bearish = (
+            btc_bearish_hourly_context(
+                candles_by_symbol.get("BTC/USDT:USDT", [])
+            )
+            if require_btc_1h_bearish
+            else True
+        )
+        for _, symbol, _ in liquid[:20]:
+            candidate = candidate_for(
+                symbol,
+                float(tickers[symbol].get("percentage") or 0),
+                True,
+            )
+            reasons = list(candidate.rejection_reasons)
+            if not rsi_in_range(
+                candles_by_symbol.get(symbol, []),
+                minimum_rsi,
+                maximum_rsi,
+            ):
+                reasons.append(
+                    f"15-minute RSI is outside the {minimum_rsi:g}-"
+                    f"{maximum_rsi:g} strategy band"
+                )
+            if require_btc_1h_bearish and not btc_1h_bearish:
+                reasons.append("Bitcoin 1-hour trend is not bearish")
+            plus5_candidates.append(
+                replace(
+                    candidate,
+                    rejection_reasons=tuple(dict.fromkeys(reasons)),
+                )
+            )
+    return candidates_a, candidates_b, high_frequency_candidates, plus5_candidates
 
 
 def wait_for_next_scan(runtime: RuntimeState, scan_started_clock: float, interval: int) -> None:
@@ -239,6 +293,7 @@ def _paper_reconciliation_paths() -> list:
             "strategy_b_fixed_forward.db",
             "strategy_b_forward.db",
             "strategy_d_forward.db",
+            "strategy_plus5_forward.db",
             "high_frequency_paper.db",
         )
     ]
@@ -368,9 +423,22 @@ def run(
     high_frequency_paper = None
     shadow_paper = None
     aggressive_paper = None
+    plus5_forward_paper = None
     research_suite = None
     if paper:
         monitor_exchange = exchange
+        plus5_config = config.get("plus5_net_roi_forward", {})
+        if plus5_config.get("enabled", False):
+            plus5_portfolio_config = plus5_forward_config(config)
+            plus5_forward_paper = StrategyForwardPaper(
+                plus5_portfolio_config,
+                monitor_exchange,
+                operation_lock=operation_lock,
+                strategies=(STRATEGY_D,),
+                database_paths={
+                    STRATEGY_D: PLUS5_FORWARD_DATABASE
+                },
+            )
         paper_monitor = PaperPositionMonitor(
             config,
             monitor_exchange,
@@ -393,6 +461,8 @@ def run(
                 operation_lock=operation_lock,
             )
             forward_paper.start()
+        if plus5_forward_paper is not None:
+            plus5_forward_paper.start()
         if config.get("shadow_paper_enabled", False):
             shadow_paper = ShadowForwardPaper(
                 config,
@@ -453,6 +523,10 @@ def run(
                 forward_positions_active = bool(
                     forward_paper and forward_paper.has_open_positions()
                 )
+                plus5_positions_active = bool(
+                    plus5_forward_paper
+                    and plus5_forward_paper.has_open_positions()
+                )
                 research_positions_active = bool(
                     research_suite and research_suite.has_open_positions()
                 )
@@ -468,6 +542,8 @@ def run(
                 )
                 if research_suite:
                     research_suite.request_shutdown_when_flat()
+                if plus5_forward_paper:
+                    plus5_forward_paper.request_shutdown_when_flat()
                 if high_frequency_paper:
                     high_frequency_paper.request_shutdown_when_flat()
                 if shadow_paper:
@@ -477,6 +553,7 @@ def run(
                 if paper and (
                     broker.get_position()
                     or forward_positions_active
+                    or plus5_positions_active
                     or research_positions_active
                     or high_frequency_positions_active
                     or shadow_positions_active
@@ -499,7 +576,12 @@ def run(
             scan_started = datetime.now(timezone.utc)
             scan_started_clock = time.monotonic()
             try:
-                candidates, forward_candidates, high_frequency_candidates = (
+                (
+                    candidates,
+                    forward_candidates,
+                    high_frequency_candidates,
+                    plus5_candidates,
+                ) = (
                     scan_strategies_and_experiment_once(
                         config,
                         exchange,
@@ -579,6 +661,21 @@ def run(
                     )
                     print(
                         "FORWARD RESEARCH RECORDING ERROR "
+                        f"{type(exc).__name__}: {safe_error}",
+                        flush=True,
+                    )
+            if plus5_forward_paper is not None:
+                try:
+                    plus5_forward_paper.process_signals(
+                        {"BEARISH CONTINUATION": plus5_candidates}
+                    )
+                except Exception as exc:
+                    safe_error = redact_sensitive_text(exc)
+                    runtime.log_execution_error(
+                        f"+5% net ROI paper processing failed: {safe_error}"
+                    )
+                    print(
+                        "+5% NET ROI PAPER PROCESSING ERROR "
                         f"{type(exc).__name__}: {safe_error}",
                         flush=True,
                     )
@@ -713,6 +810,7 @@ def run(
             print(
                 f"{scan_started.isoformat(timespec='seconds')} SCAN COMPLETE "
                 f"losers={len(top10)} "
+                f"plus5_signals={len(plus5_candidates)} "
                 f"best={best.symbol if best else 'none'} "
                 f"score={best.score if best else 0:.1f} "
                 f"qualified={len(qualified)}",
@@ -1087,6 +1185,9 @@ def run(
         if forward_paper is not None:
             forward_paper.request_shutdown_when_flat()
             forward_paper.join(timeout=5)
+        if plus5_forward_paper is not None:
+            plus5_forward_paper.request_shutdown_when_flat()
+            plus5_forward_paper.join(timeout=5)
         if high_frequency_paper is not None:
             high_frequency_paper.request_shutdown_when_flat()
             high_frequency_paper.join(timeout=5)
